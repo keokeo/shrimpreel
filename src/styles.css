@@ -1,5 +1,7 @@
 /* 只扫描 src/：默认会扫整个仓库，README、docs 里像类名的词会被编进 CSS，dev 下改文档还会让页面整页刷新 */
 @import 'tailwindcss' source('.');
+/* 字体和它的许可证文本不是代码，许可证里的英文单词会被当成类名 */
+@source not './assets';
 
 @custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
 
@@ -95,6 +97,77 @@
   --accent-text: oklch(93% 0.2 112);
   --accent-2: oklch(80% 0.12 200);
   --glow: oklch(93% 0.2 112 / 0.1);
+  color-scheme: dark;
+}
+
+/* holiday：圣诞。亮色是偏冷的霜白，暗色是“平安夜”深松绿；蔓越莓红强调、暖金点缀，标题用 Young Serif。
+   格纹丝带（页头、页脚、Logo）和首屏飘雪写在文件末尾。暗色一组同样要把颜色全部重写 */
+@font-face {
+  font-family: 'Young Serif';
+  font-style: normal;
+  font-weight: 400;
+  /* optional：字体在首次渲染前到了才用，没到就整页用后备衬线，不会中途换字体造成布局偏移；__root 里按主题 preload */
+  font-display: optional;
+  src: url('./assets/fonts/young-serif-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F,
+    U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+[data-skin='holiday'] {
+  --font-display-family: 'Young Serif', 'Iowan Old Style', 'Palatino Linotype', Palatino, Georgia, 'Songti SC', 'STSong',
+    serif;
+  --btn-radius: 9999px;
+  --card-radius: 1.25rem;
+  --field-radius: 0.75rem;
+  --btn-primary-bg: var(--accent);
+  --btn-primary-fg: var(--accent-fg);
+  --tab-active-bg: var(--accent);
+  --tab-active-fg: var(--accent-fg);
+  --step-bg: var(--accent);
+  --step-fg: var(--accent-fg);
+  --style-ring: var(--accent);
+  --accent-fg: #ffffff;
+  /* 格纹：圣诞红底，半透明松绿宽条横竖交叉（交叉处更深），细金线；Logo 和丝带共用 */
+  --tartan:
+    repeating-linear-gradient(90deg, rgb(15 46 36 / 0.55) 0 6px, transparent 6px 11px, rgb(240 200 100 / 0.95) 11px 12px, transparent 12px 24px),
+    repeating-linear-gradient(0deg, rgb(15 46 36 / 0.55) 0 6px, transparent 6px 11px, rgb(240 200 100 / 0.95) 11px 12px, transparent 12px 24px),
+    linear-gradient(#c41e3a, #c41e3a);
+  --logo-bg: var(--tartan);
+  --logo-fg: #ffffff;
+  --footer-bg: #0f2e24;
+  --footer-fg: #f3efe6;
+  /* 暖雪白贺卡底色 + 圣诞红 + 松针绿 + 铃铛金，告别偏冷灰绿 */
+  --bg: #fbf7f0;
+  --bg-soft: #f2ebe0;
+  --card: #fffdf9;
+  --fg: #18251e;
+  --muted: #5a645d;
+  --line: #e4d8c6;
+  --ink: #144230;
+  --ink-fg: #faf6ef;
+  --accent: #c41e3a;
+  --accent-text: #a91830;
+  --accent-2: #d49b2a;
+  --glow: rgb(196 30 58 / 0.13);
+  color-scheme: light;
+}
+
+[data-skin='holiday'][data-theme='dark'] {
+  --footer-bg: #07130f;
+  --footer-fg: #f3efe6;
+  --bg: #0b1a15;
+  --bg-soft: #10241d;
+  --card: #132a22;
+  --fg: #f3efe6;
+  --muted: #a3b2a9;
+  --line: #22392f;
+  --ink: #f3efe6;
+  --ink-fg: #0b1a15;
+  /* 按钮白字对它要 ≥ 4.5:1（悬停 opacity-90 后仍 ≥ 4.5:1），大号数字对卡片 ≥ 3:1，所以比小字用的 --accent-text 深 */
+  --accent: #cf3149;
+  --accent-text: #ff7d8c;
+  --accent-2: #e2b552;
+  --glow: rgb(207 49 73 / 0.18);
   color-scheme: dark;
 }
 
@@ -244,6 +317,96 @@
 
 .hero-glow {
   background: radial-gradient(60% 50% at 70% 30%, var(--glow), transparent 70%);
+}
+
+/* holiday：Young Serif 只有 400 一种字重，不让浏览器假粗、假斜（页脚 italic 的宣言保持正体）；
+   品牌名用标题字体、正常大小写；小标签不用全大写 */
+[data-skin='holiday'] .font-display {
+  font-weight: 400;
+  font-synthesis: none;
+  letter-spacing: -0.01em;
+}
+[data-skin='holiday'] .brand-name {
+  font-family: var(--font-display-family);
+  font-size: 1.25rem;
+  font-weight: 400;
+  font-synthesis: none;
+  letter-spacing: 0;
+  text-transform: none;
+}
+[data-skin='holiday'] .eyebrow {
+  font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: none;
+}
+[data-skin='holiday'] .site-header .eyebrow {
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+/* 格纹丝带：页头顶边一条圣诞红绿金格纹（配细金边），页脚顶边一条宽格纹；绝对定位，不改变页头高度 */
+[data-skin='holiday'] .site-header::before,
+[data-skin='holiday'] .site-footer::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 7px;
+  background: var(--tartan);
+  /* 竖条那层错开，让金线落在丝带中间 */
+  background-position:
+    0 0,
+    0 -9px,
+    0 0;
+  box-shadow: 0 1px 0 rgb(212 155 42 / 0.45);
+  pointer-events: none;
+}
+[data-skin='holiday'] .site-footer {
+  position: relative;
+}
+[data-skin='holiday'] .site-footer::before {
+  height: 12px;
+  background-position:
+    0 0,
+    0 -3px,
+    0 0;
+}
+
+/* 圣诞氛围卡片微饰：标签带暖金边框 */
+[data-skin='holiday'] .chip {
+  border-color: rgb(212 155 42 / 0.35);
+}
+
+/* 首屏冬夜光晕与圣诞灯饰柔光背景（飘雪动画交由离屏精灵 Canvas 组件 HolidaySnow 承担，具备真景深与自然风摆） */
+[data-skin='holiday'] .hero-glow {
+  overflow: hidden;
+  background:
+    radial-gradient(62% 52% at 82% 10%, rgb(196 30 58 / 0.15), transparent 72%),
+    radial-gradient(54% 48% at 14% 6%, rgb(110 154 190 / 0.28), transparent 70%),
+    radial-gradient(46% 38% at 52% 0%, rgb(222 172 68 / 0.18), transparent 68%),
+    linear-gradient(180deg, rgb(206 222 238 / 0.72) 0%, rgb(251 247 240 / 0) 54%);
+}
+[data-skin='holiday'][data-theme='dark'] .hero-glow {
+  background:
+    radial-gradient(60% 50% at 80% 14%, rgb(207 49 73 / 0.24), transparent 72%),
+    radial-gradient(52% 46% at 16% 8%, rgb(38 118 92 / 0.26), transparent 70%),
+    radial-gradient(44% 36% at 50% 0%, rgb(232 190 90 / 0.15), transparent 68%);
+}
+/* 底部收尾 CTA：圣诞松绿底 + 柔和冬夜星光散景（纯 CSS 渐变，零持续动画开销），局域覆写 --ink/--ink-fg 保证亮暗高对比度 */
+[data-skin='holiday'] .holiday-cta {
+  --ink: #103326;
+  --ink-fg: #f6f3ea;
+}
+[data-skin='holiday'] .holiday-cta::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle 48px at 14% 24%, rgb(255 244 214 / 0.18), transparent 70%),
+    radial-gradient(circle 68px at 86% 20%, rgb(255 255 255 / 0.12), transparent 70%),
+    radial-gradient(circle 36px at 74% 82%, rgb(240 203 110 / 0.2), transparent 70%),
+    radial-gradient(circle 28px at 26% 78%, rgb(255 255 255 / 0.14), transparent 70%);
+  pointer-events: none;
 }
 
 @keyframes spin-slow {
