@@ -416,8 +416,70 @@ export async function failGeneration(env: Env, generationId: string, code: strin
   return failed
 }
 
-// 每 5 分钟：补投丢失的队列消息、超时任务失败退款、作废到期积分、年付订阅按月补发、pending 订单向支付商查单、清理过期会话和长期未支付订单、按保留期删除媒体
-export async function runScheduledMaintenance(env: Env) {
+export interface ScheduledMaintenanceOptions {
+  // 补投卡住的队列任务、超时任务判失败退款、清理过期的手机传图中转对象（默认 true）
+  jobSweep?: boolean
+  // 清理过期会话与长期未付订单、到期积分作废、订阅到期、年付补发、pending 订单查单（默认 true）
+  fullSweep?: boolean
+  // 媒体留存清理（含 R2 List，默认 true）
+  mediaSweep?: boolean
+}
+
+// 定时维护：由 src/server/cron.ts 按 UTC 分钟错峰调用。不传参数时三类都做（与拆分前一致）
+export async function runScheduledMaintenance(env: Env, options: ScheduledMaintenanceOptions = {}) {
+  const { jobSweep = true, fullSweep = true, mediaSweep = true } = options
+  if (jobSweep) {
+    // 卡住任务补投与扫码照片清扫各自独立异常隔离：任一项失败只记错，不短路另一项或后续清扫
+    try {
+      await sweepStuckJobs(env)
+    } catch (error) {
+      console.error('stuck job sweep failed', error)
+    }
+    try {
+      // 手机传图的中转对象（handoff/）：每次都清（只 List 一个小前缀，开销很低），物理留存不超过 HANDOFF_MAX_AGE_MS + 5 分钟
+      const handoff = await sweepHandoff(env)
+      if (handoff) console.log('handoff sweep', handoff)
+    } catch (error) {
+      console.error('handoff sweep failed', error)
+    }
+  }
+  if (fullSweep) {
+    const db = env.DB
+    const now = nowIso()
+    await db.batch([
+      db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(now),
+      db
+        .prepare(`UPDATE orders SET status = 'canceled', updated_at = ? WHERE status = 'pending' AND created_at < ?`)
+        .bind(now, new Date(Date.now() - 24 * 3600_000).toISOString()),
+      db
+        .prepare(
+          `UPDATE subscriptions
+           SET status = 'expired', ended_at = COALESCE(ended_at, current_period_end), next_grant_at = NULL, updated_at = ?
+           WHERE status IN ('active', 'past_due') AND cancel_at_period_end = 1 AND current_period_end IS NOT NULL AND current_period_end < ?`,
+        )
+        .bind(now, now),
+      ...expireStatements(db, now),
+    ])
+
+    // 年付订阅按月补发积分
+    const grants = await grantDueSubscriptions(env)
+    if (grants.checked) console.log('subscription grants', grants)
+  }
+
+  if (mediaSweep) {
+    const swept = await sweepExpiredMedia(env)
+    if (swept.uploads || swept.outputs) console.log('retention sweep', swept)
+  }
+
+  if (fullSweep) {
+    // 24 小时内的 pending 订单向支付商查单，补救丢失的 webhook（超过 24 小时的已在上面取消，两者不重叠）
+    const reconciled = await reconcilePendingOrders(env)
+    if (reconciled.checked) console.log('order reconcile sweep', reconciled)
+  }
+}
+
+// 补投丢失的队列消息；超时任务判失败并退积分
+async function sweepStuckJobs(env: Env) {
   const db = env.DB
   const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString()
   const timeoutBefore = new Date(Date.now() - JOB_TIMEOUT_MINUTES * 60_000).toISOString()
@@ -447,36 +509,6 @@ export async function runScheduledMaintenance(env: Env) {
       await failGeneration(env, generation.id, 'submit_failed', 'Provider submission did not complete')
     }
   }
-
-  const now = nowIso()
-  await db.batch([
-    db.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(now),
-    db
-      .prepare(`UPDATE orders SET status = 'canceled', updated_at = ? WHERE status = 'pending' AND created_at < ?`)
-      .bind(now, new Date(Date.now() - 24 * 3600_000).toISOString()),
-    db
-      .prepare(
-        `UPDATE subscriptions
-         SET status = 'expired', ended_at = COALESCE(ended_at, current_period_end), next_grant_at = NULL, updated_at = ?
-         WHERE status IN ('active', 'past_due') AND cancel_at_period_end = 1 AND current_period_end IS NOT NULL AND current_period_end < ?`,
-      )
-      .bind(now, now),
-    ...expireStatements(db, now),
-  ])
-
-  // 年付订阅按月补发积分
-  const grants = await grantDueSubscriptions(env)
-  if (grants.checked) console.log('subscription grants', grants)
-
-  const swept = await sweepExpiredMedia(env)
-  if (swept.uploads || swept.outputs) console.log('retention sweep', swept)
-  // 手机传图的中转对象（handoff/）：没被取走的最长保留 1 小时
-  const handoff = await sweepHandoff(env)
-  if (handoff) console.log('handoff sweep', handoff)
-
-  // 24 小时内的 pending 订单向支付商查单，补救丢失的 webhook（超过 24 小时的已在上面取消，两者不重叠）
-  const reconciled = await reconcilePendingOrders(env)
-  if (reconciled.checked) console.log('order reconcile sweep', reconciled)
 }
 
 function parseMeta(value: string | null): Record<string, unknown> {

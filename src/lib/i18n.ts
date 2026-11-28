@@ -78,7 +78,8 @@ export function useLocalePath() {
 }
 
 export function absoluteUrl(path: string) {
-  return `https://${site.domain}${path === '/' ? '' : path}`
+  const domain = site.domain.trim().toLowerCase().replace(/\.+$/, '')
+  return `https://${domain}${path === '/' ? '' : path}`
 }
 
 // 每个页面的 SEO head：title/description/canonical/hreflang/OG

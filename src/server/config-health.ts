@@ -57,9 +57,35 @@ const PLACEHOLDER_HOSTS = /(^|\.)(example\.(com|org|net)|localhost)$|^127\.|SUBD
 
 const text = (value: string | undefined) => value?.replace(/^\uFEFF+/, '').trim() ?? ''
 
+// 域名归一化：去首尾空白、转小写、去掉末尾点号（DNS FQDN 写法如 Example.COM.）。
+// config-health、util.ts（isIndexable）、seo.ts、doctor.mjs、seo-check.mjs 共用这一口径
+export function normalizeHostname(host: string) {
+  return host.trim().toLowerCase().replace(/\.+$/, '')
+}
+
+// 正式站点的规范 HTTPS origin（不带默认端口和末尾点号）
+export function canonicalSiteOrigin(domain: string) {
+  const host = normalizeHostname(domain)
+  return host ? `https://${host}` : ''
+}
+
+// 从 URL 提取归一化后的 origin（协议小写、主机名小写并去末尾点号、保留非默认端口）
+export function normalizedUrlOrigin(rawUrl: string | URL): string | null {
+  try {
+    const parsed = rawUrl instanceof URL ? rawUrl : new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    const host = normalizeHostname(parsed.hostname)
+    if (!host) return null
+    return `${parsed.protocol}//${host}${parsed.port ? `:${parsed.port}` : ''}`
+  } catch {
+    return null
+  }
+}
+
 function hostOf(url: string) {
   try {
-    return new URL(url).hostname.toLowerCase()
+    const host = normalizeHostname(new URL(url).hostname)
+    return host || null
   } catch {
     return null
   }
@@ -88,15 +114,25 @@ export function checkConfig(input: ConfigInput): ConfigIssue[] {
   }
 
   const siteUrl = vars('SITE_URL')
+  const domain = normalizeHostname(input.siteDomain)
+  const expectedOrigin = canonicalSiteOrigin(input.siteDomain)
+  const siteOrigin = normalizedUrlOrigin(siteUrl)
   const host = hostOf(siteUrl)
-  if (!host || !siteUrl.startsWith('https://')) {
+  if (!host || !/^https:\/\//i.test(siteUrl) || !siteOrigin) {
     error('SITE_URL', `SITE_URL=${siteUrl || '(空)'}：必须是 https 的站点地址`)
   } else if (PLACEHOLDER_HOSTS.test(host)) {
     error('SITE_URL', `SITE_URL 仍是占位地址（${host}）`)
-  } else if (production && !sameSite(host, input.siteDomain.toLowerCase())) {
+  } else if (production && !sameSite(host, domain)) {
     error('SITE_URL', `SITE_URL 的域名 ${host} 与 site.domain（${input.siteDomain}）不一致：canonical、sitemap 和 CSRF 同源校验都依赖它们一致`)
+  } else if (production && siteOrigin !== expectedOrigin) {
+    // 收录判定（util.ts 的 isIndexable）要求 SITE_URL 的归一化 origin 恰好是 https://<normalized site.domain>：
+    // 写成 www 子域、带端口时全站页面都会被加上 X-Robots-Tag: noindex、robots.txt 禁止抓取，www→根域的 301 也不会生效
+    error(
+      'SITE_URL',
+      `SITE_URL 的 origin（${siteOrigin}）不是 ${expectedOrigin}：正式站会全站输出 noindex、robots.txt 禁止抓取。把 SITE_URL 设为 ${expectedOrigin}（www 由 Worker 301 到根域）`,
+    )
   }
-  if (production && PLACEHOLDER_HOSTS.test(input.siteDomain)) {
+  if (production && PLACEHOLDER_HOSTS.test(domain)) {
     error('site.domain', `src/config/site.ts 的 domain 仍是占位值（${input.siteDomain}）`)
   }
 
@@ -179,7 +215,11 @@ export function checkConfig(input: ConfigInput): ConfigIssue[] {
   } else error('OUTPUT_MODERATION', `未知的 OUTPUT_MODERATION=${outputModeration}，可选 frames、off`)
 
   if (vars('TURNSTILE_SITE_KEY')) requireSecrets(['TURNSTILE_SECRET_KEY'], 'Turnstile')
-  else warn('TURNSTILE_SITE_KEY', 'TURNSTILE_SITE_KEY 为空：留言和举报表单没有人机校验，只靠限流')
+  else warn('TURNSTILE_SITE_KEY', 'TURNSTILE_SITE_KEY 为空：留言和举报表单没有人机校验，免费用户生成也不要求人机验证，只靠限流')
+
+  // D1 备份方式（src/server/cron.ts）：r2 = Cron 每天导出到 R2；time-travel = 只依赖 D1 Time Travel（Workers 免费版建议）
+  const backupMode = (vars('D1_BACKUP_MODE') || 'r2').toLowerCase()
+  if (backupMode !== 'r2' && backupMode !== 'time-travel') error('D1_BACKUP_MODE', `未知的 D1_BACKUP_MODE=${backupMode}，可选 r2、time-travel`)
 
   // Umami 同域代理（可选）：只检查格式
   const umami = vars('UMAMI_ORIGIN')
@@ -214,7 +254,7 @@ export function checkConfig(input: ConfigInput): ConfigIssue[] {
   }
 
   const from = vars('EMAIL_FROM')
-  const fromDomain = from.split('@')[1]?.toLowerCase() ?? ''
+  const fromDomain = normalizeHostname(from.split('@')[1] ?? '')
   if (!from) warn('EMAIL_FROM', 'EMAIL_FROM 为空：不发交易邮件和管理员提醒')
   else if (!fromDomain || PLACEHOLDER_HOSTS.test(fromDomain)) error('EMAIL_FROM', `EMAIL_FROM=${from}：不是可发信的地址`)
   else {
@@ -226,7 +266,7 @@ export function checkConfig(input: ConfigInput): ConfigIssue[] {
         '未配置 RESEND_API_KEY：Cloudflare Email Service 在 Workers Free 上只能发给 Cloudflare 里已验证的地址（管理员），发给用户需要 Workers Paid，或配置 RESEND_API_KEY 改走 Resend',
       )
     }
-    if (production && !PLACEHOLDER_HOSTS.test(input.siteDomain) && !sameSite(fromDomain, input.siteDomain.toLowerCase())) {
+    if (production && !PLACEHOLDER_HOSTS.test(domain) && !sameSite(fromDomain, domain)) {
       warn(
         'EMAIL_FROM',
         resend

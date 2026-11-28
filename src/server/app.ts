@@ -7,10 +7,12 @@ import { GENERATION_ID_PATTERN } from '#/lib/xmp'
 import { exportFileName, exportUserData } from './account-export'
 import { adminRoutes } from './admin'
 import { runHealthCheck } from './alerts'
+import { bonusEmailHash, userHasPaidOrder } from './anti-abuse'
 import { backupDatabase } from './backup'
 import { classifyTouch, deviceFromUserAgent, requestAttribution, sanitizeTouch } from './attribution'
 import { deletedEmailHash, endSession, loadSessionUser, publicUser, startSession, upsertUser } from './auth'
 import { CLIENT_ERROR_PATH, summarizeClientError } from './client-error'
+import { normalizedUrlOrigin } from './config-health'
 import { clawbackStatements, expireStatements, ledgerStatements } from './credits'
 import { consentText } from './consent'
 import { CSP_REPORT_PATH, summarizeCspReports } from './csp'
@@ -80,8 +82,9 @@ app.use('/api/*', async (c, next) => {
   const external = c.req.path.startsWith('/api/webhooks/') || c.req.path === CSP_REPORT_PATH || c.req.path === CLIENT_ERROR_PATH
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !external) {
     const origin = c.req.header('origin')
-    const allowed = [new URL(c.req.url).origin, new URL(c.env.SITE_URL).origin]
-    if (!origin || !allowed.includes(origin)) throw new ApiError(403, 'bad_origin')
+    const reqOrigin = origin ? normalizedUrlOrigin(origin) : null
+    const allowed = [normalizedUrlOrigin(c.req.url), normalizedUrlOrigin(c.env.SITE_URL)].filter(Boolean)
+    if (!reqOrigin || !allowed.includes(reqOrigin)) throw new ApiError(403, 'bad_origin')
   }
   c.set('user', external ? null : await loadSessionUser(c))
   await next()
@@ -131,6 +134,9 @@ app.get('/api/me', async (c) => {
   const settings = await getSettings(c.env)
   const clientId = googleClientId(c.env) ?? null
   const oneTapNonce = !user && clientId ? issueOneTapNonce(c) : null
+  const siteKey = turnstileSiteKey(c.env)
+  // 与 /api/generations 的校验同一条件：免费用户生成前要过人机验证（见 src/server/anti-abuse.ts 第 4 层）
+  const requireGenerationCaptcha = Boolean(siteKey && user && user.role !== 'admin' && !(await userHasPaidOrder(c.env.DB, user.id)))
   c.header('Cache-Control', 'no-store')
   return c.json({
     user: user ? publicUser(user) : null,
@@ -139,7 +145,8 @@ app.get('/api/me', async (c) => {
       googleClientId: clientId,
       devLogin: !isProduction(c.env),
       paymentProvider: settings.paymentProvider || c.env.PAYMENT_PROVIDER,
-      turnstileSiteKey: turnstileSiteKey(c.env),
+      turnstileSiteKey: siteKey,
+      requireGenerationCaptcha,
       notice: publicNotice(settings),
     },
   })
@@ -183,6 +190,7 @@ app.get('/api/auth/google/callback', async (c) => {
       googleSub: profile.sub,
       country: c.req.header('cf-ipcountry') ?? null,
       locale: null,
+      signupIp: c.req.header('cf-connecting-ip') ?? null,
       attribution: requestAttribution(c, 'first'),
       referral: await requestReferral(c),
     })
@@ -219,6 +227,7 @@ app.post('/api/auth/google/one-tap', async (c) => {
     googleSub: profile.sub,
     country: c.req.header('cf-ipcountry') ?? null,
     locale: null,
+    signupIp: c.req.header('cf-connecting-ip') ?? null,
     attribution: requestAttribution(c, 'first'),
     referral: await requestReferral(c),
   })
@@ -285,10 +294,11 @@ app.post('/api/uploads', async (c) => {
 
 app.post('/api/generations', async (c) => {
   const user = requireUser(c)
-  const settings = await getSettings(c.env)
+  // 维护模式与每日上限门禁直读权威 D1，避免多实例下 KV 写/删故障导致旧缓存掩盖开关变更
+  const settings = await getSettings(c.env, { fresh: true })
   assertOpen(settings, user)
   await rateLimit(c.env.GENERATE_LIMITER, user.id)
-  const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown }>(c)
+  const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown; turnstileToken?: string }>(c)
   // 生成前必须同意（照片是本人或已获许可、对方成年）：服务端留存同意时间和当时的文案原文
   if (body.consent !== true) throw new ApiError(400, 'consent_required')
   // 不带 styleId 用默认风格；带了但不存在报错，不悄悄换风格
@@ -321,6 +331,10 @@ app.post('/api/generations', async (c) => {
   if ((active?.n ?? 0) >= MAX_ACTIVE_JOBS_PER_USER) throw new ApiError(429, 'too_many_active_jobs')
   const cap = settings.generationDailyCap
   if (cap > 0 && (await generationsToday(db, nowIso())) >= cap) throw new ApiError(429, 'daily_limit')
+  // 免费用户（没有已付订单）提交生成要过 Turnstile，付费用户与管理员免验证；没配 TURNSTILE_SITE_KEY 时 verifyTurnstile 直接放行
+  if (turnstileSiteKey(c.env) && user.role !== 'admin' && !(await userHasPaidOrder(db, user.id))) {
+    await verifyTurnstile(c.env, body.turnstileToken, c.req.header('cf-connecting-ip'))
+  }
   await rememberLocale(c.env, user, body.locale)
 
   const providerId = videoProviderIdForStyle(c.env, style)
@@ -521,7 +535,8 @@ app.post('/api/redeem', async (c) => {
 
 app.post('/api/checkout', async (c) => {
   const user = requireUser(c)
-  const settings = await getSettings(c.env)
+  // 维护模式、暂停收款和收款渠道开关门禁直读权威 D1，确保 KV 写/删失败时绝不被旧缓存放行
+  const settings = await getSettings(c.env, { fresh: true })
   assertCheckoutOpen(settings, user)
   await rateLimit(c.env.AUTH_LIMITER, `checkout:${user.id}`)
   const body = await readJson<{ packageId: string; locale: string }>(c)
@@ -833,6 +848,8 @@ app.post('/api/t/visit', async (c) => {
 app.post('/api/webhooks/waffo', async (c) => {
   const raw = await c.req.text()
   const payload = await verifyWaffoWebhook(raw, c.req.header('x-waffo-signature'), waffoEnvironment(c.env))
+  // 同一商户下多个店铺共用 webhook 时，只处理本站店铺的事件（签名已验证，返回 200 让 Waffo 不再重试）
+  if (c.env.WAFFO_STORE_ID && payload.storeId !== c.env.WAFFO_STORE_ID) return c.json({ received: true, status: 'ignored' })
   const result = await processPaymentEvent(c.env, 'waffo', normalizeWaffoEvent(payload), raw)
   return c.json({ received: true, ...result })
 })
@@ -926,6 +943,10 @@ app.delete('/api/account', async (c) => {
     } while (cursor)
   }
   const db = c.env.DB
+  const deletedAt = nowIso()
+  // 留存规范化后的邮箱哈希（存量老用户没有 bonus_email_hash 时在匿名化前按原邮箱即时算出），
+  // 防止注销后换 +tag 或 Gmail 点号别名再次领取注册赠送
+  const canonicalBonusHash = user.bonus_email_hash ?? (await bonusEmailHash(c.env, user.email))
   await db.batch([
     db.prepare('DELETE FROM generations WHERE user_id = ?').bind(user.id),
     db.prepare('DELETE FROM uploads WHERE user_id = ?').bind(user.id),
@@ -942,8 +963,13 @@ app.delete('/api/account', async (c) => {
       )
       .bind(`deleted+${user.id}@deleted.invalid`, user.id),
     db
-      .prepare('INSERT OR IGNORE INTO deleted_accounts (email_hash, deleted_at) VALUES (?, ?)')
-      .bind(await deletedEmailHash(c.env, user.email), nowIso()),
+      .prepare(
+        `INSERT INTO deleted_accounts (email_hash, bonus_email_hash, deleted_at) VALUES (?, ?, ?)
+         ON CONFLICT (email_hash) DO UPDATE SET
+           bonus_email_hash = COALESCE(deleted_accounts.bonus_email_hash, excluded.bonus_email_hash),
+           deleted_at = excluded.deleted_at`,
+      )
+      .bind(await deletedEmailHash(c.env, user.email), canonicalBonusHash, deletedAt),
   ])
   await endSession(c)
   await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run()

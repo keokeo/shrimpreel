@@ -21,8 +21,8 @@ const CARD_DECLINED = '4576750000000220'
 const starter = site.packages.find((p) => p.id === 'starter')!
 const monthly = site.plans.find((p) => p.id === 'monthly')!
 
-// 退款不放进这里：Waffo 退款异步（实测 12–22 分钟才回 refund.succeeded），且每笔支付只能退一次，跑一次就废一笔订单。
-// 退款按比例回收积分由 tests/unit/refunds.test.ts 和 Dodo sandbox 的部分退款用例覆盖
+// Waffo 退款是异步的，实测通知可能等 12–22 分钟，正常 sandbox 回归不等退款。
+const REFUND = process.env.SANDBOX_WAFFO_REFUND === '1'
 
 async function payOnWaffo(page: Page, card: string) {
   // 邮箱由下单时的 buyerEmail 预填，国家默认 United States
@@ -54,6 +54,10 @@ test.describe.serial('Waffo sandbox', () => {
   })
 
   test('测试卡付款：点 Done 跳回结果页显示到账，积分只入账一次，再次查单不重复入账', async ({ page }) => {
+    if (REFUND) {
+      expect(WEBHOOK, 'Waffo 退款验收需要 SANDBOX_WEBHOOK=1').toBe(true)
+      test.setTimeout(35 * 60_000)
+    }
     await devLogin(page.request, uniqueEmail('sandbox-waffo'))
     const before = await credits(page.request)
 
@@ -76,6 +80,17 @@ test.describe.serial('Waffo sandbox', () => {
     expect(detail.events.filter((e) => e.status === 'processed')).toHaveLength(1)
     expect(detail.events.every((e) => e.status === 'processed' || e.status === 'duplicate')).toBe(true)
     expect(await credits(page.request)).toBe(before + starter.credits)
+
+    if (REFUND) {
+      const refund = await post(admin, `/api/admin/orders/${orderId}/refund`, { note: 'Waffo sandbox full refund', mode: 'provider' })
+      expect(refund.status(), await refund.text()).toBe(200)
+      expect(await refund.json()).toMatchObject({ requested: true, refunded: false })
+
+      const updated = await waitForWebhook(admin, orderId, /^refund\.succeeded$/, 30 * 60_000)
+      expect(updated.order.status).toBe('refunded')
+      expect(updated.ledger.map((entry) => entry.delta)).toEqual([starter.credits, -starter.credits])
+      expect(await credits(page.request)).toBe(before)
+    }
   })
 
   test('拒付卡：Waffo 显示付款失败，查单不会把失败的付款当成到账，订单留在 pending', async ({ page }) => {

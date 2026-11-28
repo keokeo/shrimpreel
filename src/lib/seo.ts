@@ -1,6 +1,6 @@
 // 结构化数据（JSON-LD）。全部由 site 配置与文案生成，上新词无需改这里。
 // 注意：不要编造 aggregateRating / review，SoftwareApplication 没有评分时拿不到星级富结果，但实体信息仍会被理解。
-import { defaultStyle, localePath, site, type Locale } from '#/config/site'
+import { defaultStyle, localePath, packageMakes, site, type Locale } from '#/config/site'
 import { absoluteUrl, htmlLang } from './i18n'
 
 const ORG_ID = absoluteUrl('/#organization')
@@ -104,5 +104,61 @@ export function articleJsonLd(
     author: publisherRef,
     publisher: { ...publisherRef, logo: { '@type': 'ImageObject', url: absoluteUrl('/favicon.svg') } },
     mainEntityOfPage: absoluteUrl(localePath(locale, path)),
+  }
+}
+
+type PricingSchemaCopy = {
+  serviceName: string
+  serviceType: string
+  serviceDescription: string
+  catalogName: string
+  offerName: (name: string, credits: number) => string
+  offerDescription: (credits: number, makes: string) => string
+}
+
+// 定价页：WebPage（带 inLanguage、isPartOf）→ mainEntity Service → hasOfferCatalog OfferCatalog → 每个积分包一个 Offer。
+// 积分包是数字服务，不用 Product / InStock 等实体零售语义；Service、OfferCatalog、Offer 不放 inLanguage；
+// Offer 省略 eligibleQuantity（积分数量写在 name/description 里，eligibleQuantity 表示“可购买件数”，填积分数会被误解）。
+// scripts/seo-check.mjs 的 validatePricingJsonLd 核对这里的结构
+export function pricingJsonLd(
+  locale: Locale,
+  page: { name: string; description: string },
+  copy: { packages: Record<string, { name: string }>; schema: PricingSchemaCopy; makes: (items: { videos: number; seconds: number }[]) => string },
+) {
+  const pricingUrl = absoluteUrl(localePath(locale, '/pricing'))
+  const ogImage = absoluteUrl(site.ogImage)
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'WebPage',
+    '@id': `${pricingUrl}#webpage`,
+    url: pricingUrl,
+    name: page.name,
+    description: page.description,
+    inLanguage: htmlLang(locale),
+    isPartOf: { '@id': SITE_ID },
+    primaryImageOfPage: { '@type': 'ImageObject', url: ogImage },
+    mainEntity: {
+      '@type': 'Service',
+      name: copy.schema.serviceName,
+      description: copy.schema.serviceDescription,
+      url: pricingUrl,
+      serviceType: copy.schema.serviceType,
+      provider: publisherRef,
+      hasOfferCatalog: {
+        '@type': 'OfferCatalog',
+        name: copy.schema.catalogName,
+        itemListElement: site.packages.map((pack) => {
+          const makes = packageMakes(pack.credits)
+          return {
+            '@type': 'Offer',
+            name: copy.schema.offerName(copy.packages[pack.id]?.name ?? pack.id, pack.credits),
+            description: copy.schema.offerDescription(pack.credits, makes.length ? copy.makes(makes) : ''),
+            price: priceOf(pack.priceCents),
+            priceCurrency: pack.currency,
+            url: pricingUrl,
+          }
+        }),
+      },
+    },
   }
 }

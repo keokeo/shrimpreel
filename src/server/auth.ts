@@ -1,11 +1,12 @@
 import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import type { RequestAttribution } from './attribution'
+import { evaluateSignupBonus, recordSignupIpBonus, signupIpGuardStatements } from './anti-abuse'
 import { ledgerStatements } from './credits'
 import { bindReferralStatement, type SignupReferral } from './referrals'
 import { getSettings } from './settings'
 import type { AppContext, UserRow } from './types'
-import { ApiError, createId, isProduction, nowIso, randomToken, sha256Hex } from './util'
+import { ApiError, createId, isCheckConstraintError, isProduction, nowIso, randomToken, sha256Hex } from './util'
 
 const SESSION_DAYS = 30
 
@@ -76,6 +77,7 @@ export interface SignInProfile {
   googleSub: string | null
   country: string | null
   locale: string | null
+  signupIp?: string | null // 仅新用户注册时用于注册赠送防刷（只存加盐哈希）
   attribution?: RequestAttribution | null // 仅新用户注册时写入
   referral?: SignupReferral | null // 仅新用户注册时绑定邀请人
 }
@@ -119,50 +121,83 @@ export async function upsertUser(env: Env, profile: SignInProfile): Promise<User
   }
 
   const id = createId('usr')
-  const statements = [
-    db
-      .prepare(
-        `INSERT INTO users (id, email, name, avatar_url, google_sub, role, status, credits, locale, country,
-         signup_source, signup_medium, signup_campaign, signup_device, attribution, created_at, last_login_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        id,
-        email,
-        profile.name,
-        profile.picture,
-        profile.googleSub,
-        role ?? 'user',
-        profile.locale,
-        profile.country ?? profile.attribution?.country ?? null,
-        profile.attribution?.source ?? null,
-        profile.attribution?.medium ?? null,
-        profile.attribution?.campaign ?? null,
-        profile.attribution?.device ?? null,
-        profile.attribution?.json ?? null,
-        now,
-        now,
-      ),
-  ]
   // 注销过的邮箱重新注册：不发注册赠送、不绑定邀请人
   const returning = await db
     .prepare('SELECT 1 AS hit FROM deleted_accounts WHERE email_hash = ?')
     .bind(await deletedEmailHash(env, email))
     .first<{ hit: number }>()
-  if (profile.referral && !returning) statements.push(bindReferralStatement(db, id, profile.referral, now))
   const { signupBonusCredits, signupBonusValidDays } = await getSettings(env)
-  if (signupBonusCredits > 0 && !returning) {
-    statements.push(
-      ...ledgerStatements(db, {
-        userId: id,
-        delta: signupBonusCredits,
-        reason: 'signup_bonus',
-        idempotencyKey: `signup:${id}`,
-        expiresAt: signupBonusValidDays > 0 ? new Date(Date.now() + signupBonusValidDays * 86400_000).toISOString() : null,
-      }),
-    )
+  // 注册赠送防刷（src/server/anti-abuse.ts）：临时邮箱、同一邮箱别名、同网段 24 小时超额的新用户照常注册，只是不送分
+  // 防刷判定本身出错（D1 短暂故障等）时安全跳过赠送：照常建号登录，不让注册因为送分逻辑失败
+  const noBonus = { grantBonus: false, ipHash: null, emailHash: null }
+  const bonusCheck =
+    signupBonusCredits > 0 && !returning
+      ? await evaluateSignupBonus(env, email, profile.signupIp, now).catch((error: unknown) => {
+          console.error('[anti-abuse] signup bonus check failed, skipping bonus', error instanceof Error ? error.message : error)
+          return noBonus
+        })
+      : noBonus
+  if (signupBonusCredits > 0 && !returning && !bonusCheck.grantBonus) {
+    console.warn('signup bonus withheld', { userId: id, reason: 'reason' in bonusCheck ? bonusCheck.reason : undefined })
   }
-  await db.batch(statements)
+
+  const buildStatements = (withBonus: boolean) => {
+    const statements = [
+      db
+        .prepare(
+          `INSERT INTO users (id, email, name, avatar_url, google_sub, role, status, credits, locale, country,
+           signup_source, signup_medium, signup_campaign, signup_device, attribution, signup_ip_hash, bonus_email_hash,
+           created_at, last_login_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          id,
+          email,
+          profile.name,
+          profile.picture,
+          profile.googleSub,
+          role ?? 'user',
+          profile.locale,
+          profile.country ?? profile.attribution?.country ?? null,
+          profile.attribution?.source ?? null,
+          profile.attribution?.medium ?? null,
+          profile.attribution?.campaign ?? null,
+          profile.attribution?.device ?? null,
+          profile.attribution?.json ?? null,
+          bonusCheck.ipHash,
+          withBonus ? bonusCheck.emailHash : null,
+          now,
+          now,
+        ),
+    ]
+    if (profile.referral && !returning) statements.push(bindReferralStatement(db, id, profile.referral, now))
+    if (withBonus) {
+      statements.push(
+        // 同网段 24 小时上限的事务内复核：并发注册都通过了先读判定时，超出的那个在这里整体回滚
+        ...signupIpGuardStatements(db, bonusCheck.ipHash, now),
+        ...ledgerStatements(db, {
+          userId: id,
+          delta: signupBonusCredits,
+          reason: 'signup_bonus',
+          idempotencyKey: `signup:${id}`,
+          expiresAt: signupBonusValidDays > 0 ? new Date(Date.now() + signupBonusValidDays * 86400_000).toISOString() : null,
+        }),
+      )
+    }
+    return statements
+  }
+
+  let grantedBonus = bonusCheck.grantBonus
+  try {
+    await db.batch(buildStatements(grantedBonus))
+  } catch (error) {
+    // 并发注册抢到了同一个 bonus_email_hash（唯一索引），或同网段超过上限（credit_guard 的 CHECK）：后到的降级为不送分建号
+    const raced = error instanceof Error && (/bonus_email_hash/i.test(error.message) || isCheckConstraintError(error))
+    if (!grantedBonus || !raced) throw error
+    grantedBonus = false
+    await db.batch(buildStatements(false))
+  }
+  if (grantedBonus) await recordSignupIpBonus(env.KV, bonusCheck.ipHash, now)
   return (await db.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<UserRow>())!
 }
 

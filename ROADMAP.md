@@ -9,6 +9,13 @@
   - e2e：`npm run test:e2e`（64 个用例全部通过，2026-10-24）。
   - SEO：`npm run seo:check`（20 个页面 0 error）。
   - 支付商 sandbox（2026-10-21，`SANDBOX_WEBHOOK=1`，经隧道收真实 webhook）：Dodo 付款、拒付、部分退款 3 个用例通过，订阅用例的首付、激活、积分和门户通过，取消续费因 test 密钥缺 Subscriptions 写入返回 403；Waffo 付款、拒付和订阅 3 个用例全部通过。
+- 生产模块回流（2026-11-28，来自跑在 Workers 免费版上的热词站，均已去掉站点品牌与业务硬编码）：
+  - Waffo 改用官方 SDK `@waffo/pancake-ts`，商户退款保留签名适配（`waffo-refund.ts`），`npm run dev:waffo`。
+  - 注册赠送 4 层防刷（`anti-abuse.ts`，迁移 `0020_anti_abuse.sql`）：临时邮箱、规范化邮箱去重、同网段 24 小时上限、免费用户生成前 Turnstile。
+  - 营销页构建期预渲染（`npm run build:release`，`npm run deploy` 默认使用）；本地 dev 与普通 build 回退 SSR。
+  - 单条 `*/5` Cron 按分钟错峰（`cron.ts`），`D1_BACKUP_MODE=time-travel`，死信队列也每批一条；`new-site.mjs --ratelimit-base`。
+  - `/pricing` 的 WebPage + Service + OfferCatalog Schema，响应级 noindex 与正式域名一步 301，seo-check 新增 JSON-LD 逐节点、FAQ 可见一致性、hreflang 与查询串 canonical 检查。
+  - 未验证：模板本身不部署，以上在线行为（真实 Cron 错峰、真实 IP 防刷、预渲染后线上 CPU）随下一个热词站同步模板后观察；本地已跑 typecheck、单元测试、seo:check、build 与 build:release（预渲染 16 页并核对）。
 - 模板全面评审（2026-10-20）中不需要产品决策的 P0/P1 已在本地完成：
   - 工程：GitHub Actions CI（typecheck、单元测试、build，e2e 单独一个 job 并上传报告；Playwright 在 CI 重试 1 次）；README 改为 upstream remote 的多站升级流程。
   - SEO 与内链：文章改为可扩展集合（`site.articles`）；`/guides` 列表页进入导航和页脚；文章页有相关文章和可见面包屑，价格页面包屑与 BreadcrumbList 一致；FAQ、价格页、联系页链接到文章；语言切换改为可抓取的 `<a hreflang>`；sitemap `lastmod` 按页面取。

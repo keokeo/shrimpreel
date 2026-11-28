@@ -141,6 +141,7 @@ SANDBOX_PROVIDER=stripe E2E_PORT=3200 npm run test:sandbox
   1. `node scripts/webhook-proxy.mjs --port 3100 --target http://127.0.0.1:3200`，再用隧道（如 Pinggy）指向 3100。
   2. 把支付商后台的 test webhook 地址改成 `https://<隧道域名>/api/webhooks/<provider>`：`node scripts/dodo-setup.mjs --apply --webhook <url> --webhook-id <id>` 、`node scripts/waffo-setup.mjs --store STO_xxx --apply --webhook <url> --webhook-id <id>` 或 `node scripts/stripe-setup.mjs --apply --webhook <url> --webhook-id we_xxx`，签名密钥不变，也可以在后台修改。
   3. 跑完把 webhook 地址改回去，否则支付商会一直重试发往已失效的隧道。
+- Waffo 全额退款验收需同时设置 `SANDBOX_WEBHOOK=1 SANDBOX_WAFFO_REFUND=1`：成功卡用例会退掉本次新建的测试订单，等待 `refund.succeeded`，核对订单状态和积分回收。退款通知可能要 30 分钟，期间保持隧道可用。
 - 订阅用例（仅 `SANDBOX_WEBHOOK=1`）：用月付走真实收银台，等 webhook 激活订阅，检查当月积分的到期时间等于当期结束、门户地址能打开，最后取消续费。Dodo 和 Stripe 还会先取消再撤销，需要 key 有 Subscriptions 写入。中途失败时 test 订阅会一直续费，要在账单页或支付商后台手动取消。只跑订阅用例加 `--grep 订阅`，跳过加 `--grep-invert 订阅`。
 
 测试卡与已知行为：
@@ -151,7 +152,7 @@ SANDBOX_PROVIDER=stripe E2E_PORT=3200 npm run test:sandbox
 | 拒付卡 | `4000 0000 0000 0002` | `4576 7500 0000 0220` | `4000 0000 0000 0002` |
 | 回跳 | 成功或失败都跳回 `return_url` | 付款成功后停在 Waffo 结果页（订阅显示 “Subscription successful”），点 Done 才跳回；拒付停在 Waffo 失败页，不跳回 | 成功跳回 `success_url`；拒付停在收银台提示被拒，可以换卡重试 |
 | 拒付后的订单 | 有 webhook 时转 failed，没有时保持 pending | 保持 pending（本站不处理 Waffo 的失败事件） | 保持 pending（session 仍可付款，24 小时后 `checkout.session.expired` 或超时取消） |
-| 退款 | 用例退 330 美分。从商户钱包扣，付款后约 4–5 分钟才入账，余额不足时返回 409，用例会跳过，稍后重跑 | 不进用例：异步（实测 12–22 分钟），每笔支付只能退一次 | 用例退 330 美分，`refund.created` 或 `refund.updated`（succeeded）到达后回收 |
+| 退款 | 用例退 330 美分。从商户钱包扣，付款后约 4–5 分钟才入账，余额不足时返回 409，用例会跳过，稍后重跑 | 默认不进用例（异步，实测 12–22 分钟，每笔支付只能退一次）；`SANDBOX_WAFFO_REFUND=1` 时验收全额退款并等通知 | 用例退 330 美分，`refund.created` 或 `refund.updated`（succeeded）到达后回收 |
 
 收银台是第三方页面，改版后选择器会失效。失败时先看 trace 和截图，再改 `tests/sandbox/<provider>.spec.ts` 里的付款函数。
 
@@ -173,3 +174,11 @@ SANDBOX_PROVIDER=stripe E2E_PORT=3200 npm run test:sandbox
    - sandbox e2e：照 `tests/sandbox/dodo.spec.ts` 写 `foo.spec.ts`（成功卡入账一次、拒付不入账），在 `playwright.sandbox.config.ts` 的 `SANDBOX_PROVIDER` 白名单里加上 `foo`，并登记到 `tests/e2e/CATALOG.md`。
 9. 订阅（可选）：在 `normalizeFooEvent` 里给订阅扣款填 `subscription`、把订阅状态事件映射成 `kind: 'subscription'`，实现 `cancelSubscription` 和 `portalUrl`（能由商户撤销取消的再实现 `resumeSubscription`），setup 脚本里为 `sellingPlans`（开关打开时的 `site.plans`）建订阅商品，并补上映射的单元测试。
 10. 文档：在 README 两份的“第三方回调地址”表里加上回调地址和实测行为，在 ROADMAP 里记录哪些已经用 test 模式验证过。
+
+## Waffo 官方 SDK
+
+结账会话、买家 token、GraphQL 查单、订阅取消、客户门户及原始请求体验签使用 `@waffo/pancake-ts`（版本见 `package.json`，只在服务端导入，运行环境沿用 `nodejs_compat`）。写请求显式传幂等键（结账按订单号 + 分钟窗口推出，重试时不变），API 请求 20 秒超时、不自动重试，SDK 错误统一转成不含请求数据的 `payment_provider_error`（409 转 `payment_provider_conflict`），不回显凭据。配置 `WAFFO_STORE_ID` 时，签名有效但来自同一商户其他店铺的回调返回 200 `ignored`，不入账。HTTP 返回码和数据库幂等仍遵守上面的“webhook 返回码”，入账完成后才返回 200。
+
+SDK 还没有商户退款资源，所以商户退款保留原有的签名请求（`src/server/payments/waffo-refund.ts`，`refund-ticket/create-ticket`，外部单号 `<订单号>:<金额>`），不改用买家退款申请，避免改变审批语义。退款请求 20 秒超时（超时返回 504 `payment_provider_timeout`），幂等键只由订单、支付号和金额推出、不带时间窗口，超时后重试命中同一张退款单。webhook 事件始终包含订阅续费和状态事件（`src/server/payments/waffo-events.ts`），暂停售卖新订阅时已有订阅的续费照常入账。`scripts/waffo-setup.mjs` 也用 SDK，按当前 `site.packages` 和 `sellingPlans` 建商品，金额经 `minorToDisplay` 按币种换算，幂等键由店铺、套餐和请求体推出，重复运行不会重复建商品；关闭订阅时不建订阅商品、不注册订阅事件。
+
+本地测试凭据放在被忽略的 `.dev.vars`：`WAFFO_MERCHANT_ID`、`WAFFO_PRIVATE_KEY`、`WAFFO_ENVIRONMENT=test`、`WAFFO_STORE_ID`、`WAFFO_PRODUCTS`，不要把测试 Key 用于生产。`npm run dev:waffo` 读取 `.dev.vars` 中本地 `SITE_URL` 的端口（没配时 `http://127.0.0.1:3000`，只接受 127.0.0.1 / localhost）启动 dev server 并切到 Waffo，付款后回跳到同一个端口；日常 `npm run dev` 仍用 mock，不改 `.dev.vars`。

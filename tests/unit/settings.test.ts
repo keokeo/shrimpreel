@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { sellingPlans, site } from '#/config/site'
+import { app } from '#/server/app'
 import { activePaymentProviderId } from '#/server/payments'
 import { paymentProviderProblems } from '#/server/runtime-config'
 import { DEFAULT_SETTINGS, dailyCapGuard, generationsToday, getSettings, mergeSettings, parseSettingsPatch } from '#/server/settings'
-import { ApiError } from '#/server/util'
+import { ApiError, sha256Hex } from '#/server/util'
 import { type Stmt, d1Shim, kvShim, migrate } from './d1-sqlite'
 
 const invalid = (input: unknown) => {
@@ -96,6 +97,118 @@ describe('读取与每日上限（SQLite）', () => {
     const fresh = await getSettings(env())
     expect(fresh.signupBonusCredits).toBe(9)
     expect(fresh.signupBonusValidDays).toBe(site.signupBonusValidDays)
+  })
+
+  it('共享 KV 读写抛错或返回非对象时回退 D1；D1 也失败时安全回退默认值', async () => {
+    store('signupBonusCredits', '7')
+    const throwingKv = {
+      get: async () => {
+        throw new Error('KV GET failed: 429 Too Many Requests')
+      },
+      put: async () => {
+        throw new Error('KV PUT failed: quota exceeded')
+      },
+    } as unknown as KVNamespace
+    expect((await getSettings({ DB: db, KV: throwingKv } as unknown as Env)).signupBonusCredits).toBe(7)
+
+    // KV 存了非对象 JSON（如数组/数字）时不能当作配置对象，应回退 D1
+    kv.store.set('settings:v1', JSON.stringify(['bad']))
+    expect((await getSettings(env())).signupBonusCredits).toBe(7)
+
+    // KV 与 D1 同时故障时降级到 site.ts 默认值，不抛 500
+    const brokenDb = {
+      prepare: () => {
+        throw new Error('D1_ERROR: unavailable')
+      },
+    } as unknown as D1Database
+    expect(await getSettings({ DB: brokenDb, KV: throwingKv } as unknown as Env)).toEqual(DEFAULT_SETTINGS)
+  })
+
+  it('后台开启维护模式时 KV.put 与 KV.delete 均失败但 KV.get 仍返回旧缓存：结账路由立即返回 503 且 getSettings 绕过陈旧 KV', async () => {
+    const now = '2026-11-28T00:00:00.000Z'
+    const future = new Date(Date.now() + 86400_000).toISOString()
+    sqlite.prepare(`INSERT INTO users (id, email, role, status, credits, created_at) VALUES ('usr_admin', 'admin@example.com', 'admin', 'active', 0, ?)`).run(now)
+    sqlite.prepare(`INSERT INTO users (id, email, role, status, credits, created_at) VALUES ('usr_buyer', 'buyer@example.com', 'user', 'active', 0, ?)`).run(now)
+    const adminToken = 'admin-sess-token'
+    const buyerToken = 'buyer-sess-token'
+    sqlite.prepare(`INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, 'usr_admin', ?, ?)`).run(await sha256Hex(adminToken), future, now)
+    sqlite.prepare(`INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, 'usr_buyer', ?, ?)`).run(await sha256Hex(buyerToken), future, now)
+
+    // KV 预先存着维护模式关闭的旧缓存
+    kv.store.set('settings:v1', JSON.stringify({ maintenance: false }))
+    const deleteSpy = vi.fn(async () => {
+      throw new Error('KV DELETE failed: quota exceeded')
+    })
+    const staleKv = {
+      get: kv.get.bind(kv),
+      put: async () => {
+        throw new Error('KV PUT failed: quota exceeded')
+      },
+      delete: deleteSpy,
+    } as unknown as KVNamespace
+    const appEnv = {
+      DB: db,
+      KV: staleKv,
+      APP_ENV: 'development',
+      SITE_URL: 'http://localhost',
+      PAYMENT_PROVIDER: 'mock',
+      ADMIN_EMAILS: 'admin@example.com',
+    } as unknown as Env
+
+    // 1) 管理员开启维护模式：D1 落库，KV.put 失败后会尝试 KV.delete
+    const saveRes = await app.fetch(
+      new Request('http://localhost/api/admin/settings', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://localhost', cookie: `sid=${adminToken}` },
+        body: JSON.stringify({ values: { maintenance: true } }),
+      }),
+      appEnv,
+    )
+    expect(saveRes.status).toBe(200)
+    expect(deleteSpy).toHaveBeenCalledWith('settings:v1')
+    // 确认 KV 里依然留着旧缓存 maintenance: false
+    expect(await staleKv.get('settings:v1', { type: 'json' })).toEqual({ maintenance: false })
+
+    // 2) getSettings 立即绕过已脏 KV 读到 D1 中的 maintenance: true
+    expect((await getSettings(appEnv)).maintenance).toBe(true)
+
+    // 3) 即使换到另一份全新 KV/DB 包装对象（模拟跨 Worker 实例），普通用户发起真实结账仍立刻被拦截返回 503
+    const freshWrapperEnv = {
+      ...appEnv,
+      DB: d1Shim(sqlite) as unknown as D1Database,
+      KV: { get: kv.get.bind(kv), put: staleKv.put, delete: staleKv.delete } as unknown as KVNamespace,
+    } as unknown as Env
+    const checkoutRes = await app.fetch(
+      new Request('http://localhost/api/checkout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://localhost', cookie: `sid=${buyerToken}` },
+        body: JSON.stringify({ packageId: site.packages[0]!.id, locale: 'en' }),
+      }),
+      freshWrapperEnv,
+    )
+    expect(checkoutRes.status).toBe(503)
+    expect(await checkoutRes.json()).toMatchObject({ error: 'maintenance' })
+
+    // 4) 当 KV.put 失败但 KV.delete 成功时，旧缓存被直接清除，后续读取自然回源 D1
+    const deleteOkKv = {
+      get: kv.get.bind(kv),
+      put: async () => {
+        throw new Error('KV PUT failed')
+      },
+      delete: kv.delete.bind(kv),
+    } as unknown as KVNamespace
+    kv.store.set('settings:v1', JSON.stringify({ maintenance: true }))
+    const offRes = await app.fetch(
+      new Request('http://localhost/api/admin/settings', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://localhost', cookie: `sid=${adminToken}` },
+        body: JSON.stringify({ values: { maintenance: false } }),
+      }),
+      { ...appEnv, KV: deleteOkKv } as unknown as Env,
+    )
+    expect(offRes.status).toBe(200)
+    expect(kv.store.has('settings:v1')).toBe(false)
+    expect((await getSettings({ DB: db, KV: deleteOkKv } as unknown as Env)).maintenance).toBe(false)
   })
 
   it('每日上限按 UTC 自然日计数；超出时整个 batch 回滚，昨天的不算', async () => {

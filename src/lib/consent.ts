@@ -44,6 +44,19 @@ export function ga4BootstrapScript(ga4Id: string) {
   ].join('')
 }
 
+// Cloudflare Web Analytics（无 Cookie，不需要同意）只在正式 HTTPS 域名（含 www、无自定义端口）加载。
+// 本地带端口上报会遇到服务商 CORS 错误，也不应把开发和预发访问混入正式统计。
+// 外层内联脚本由 headScripts 注入 nonce；新建的外部脚本沿用同一个 nonce（CSP 放行 static.cloudflareinsights.com）。
+export function cfBeaconBootstrapScript(token: string, domain: string) {
+  const d = JSON.stringify(domain)
+  return [
+    `(function(){var h=location.hostname;if(location.protocol!=='https:'||location.port||(h!==${d}&&h!=='www.'+${d}))return;`,
+    "var s=document.createElement('script');s.async=true;s.src='https://static.cloudflareinsights.com/beacon.min.js';",
+    `s.setAttribute('data-cf-beacon',${JSON.stringify(JSON.stringify({ token }))});`,
+    'var c=document.currentScript;if(c&&c.nonce)s.nonce=c.nonce;document.head.appendChild(s)})()',
+  ].join('')
+}
+
 // <head> 内联脚本：Clarity 官方加载片段，加载前先给出同意状态。
 // 只在正式域名（含 www）上运行，本地开发、e2e 和 staging 不录制；/admin 不录制。
 // 依据 https://learn.microsoft.com/en-us/clarity/setup-and-installation/clarity-consent-api-v2

@@ -12,7 +12,11 @@
   "assets": {
     "directory": "./dist/client",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*", "/demo/*.mp4"]
+    // /__prerender/*：发布构建（npm run build:release）预渲染的营销页模板，只由 Worker 读取并填入 nonce（src/server/prerender.ts），
+    // 必须先进 Worker：直接由静态资源层返回会丢掉 www→根域 301、noindex、安全头和 CSP nonce，Worker 对外访问这个前缀一律 404
+    "run_worker_first": ["/api/*", "/__prerender/*", "/demo/*.mp4"],
+    // 静态资源里只有预渲染模板是 HTML：按原文件名读取，不做 .html 省略和尾斜杠重定向（页面的尾斜杠 301 由 Worker 统一处理）
+    "html_handling": "none"
   },
   "vars": {
     "APP_ENV": "development",
@@ -44,7 +48,10 @@
     "MODERATION_PROVIDER": "mock",
     // 成片输出审核：frames（抽 3 帧交给 MODERATION_PROVIDER）| off | mock（mock 只允许非 production）。
     // frames 需要 Media Transformations 绑定：在本文件加 "media": { "binding": "MEDIA_TRANSFORM" }（本地 dev 会连远程，所以模板默认不声明），再把这里改成 frames，详见 docs/env.md
-    "OUTPUT_MODERATION": "off"
+    "OUTPUT_MODERATION": "off",
+    // D1 备份：r2（默认，Cron 每天把全库导出到 R2 的 backups/d1/）| time-travel（只依赖 D1 Time Travel，Workers 免费版建议用它，
+    // 避免 Cron 里随数据量增长的全库导出超 CPU；免费版可回到 7 天内任意分钟），见 src/server/cron.ts 与 docs/env.md
+    "D1_BACKUP_MODE": "r2"
   },
   "d1_databases": [
     {
@@ -61,13 +68,14 @@
     "consumers": [
       {
         "queue": "video-template-jobs",
+        // Workers 免费版每次调用 10ms CPU：一次只处理一条任务，避免同一调用里顺序累加多条消息的 CPU
         "max_batch_size": 1,
         "max_batch_timeout": 2,
         "max_retries": 10,
         "dead_letter_queue": "video-template-jobs-dlq"
       },
       // 死信：同一个 Worker 消费，任务判失败、退积分，健康检查据此告警（src/server.ts 按 -dlq 后缀分流）
-      { "queue": "video-template-jobs-dlq", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }
+      { "queue": "video-template-jobs-dlq", "max_batch_size": 1, "max_batch_timeout": 5, "max_retries": 3 }
     ]
   },
   "ratelimits": [
@@ -78,5 +86,7 @@
   ],
   // Cloudflare Email Service（交易邮件、管理员提醒）。本地 dev / e2e 只模拟发送；不要加 "remote": true，否则会真的发信
   "send_email": [{ "name": "EMAIL" }],
+  // 唯一的 */5 按 UTC 分钟错峰分派（src/server/cron.ts）：每次补投卡住任务，5/20/35/50 分清理对账，10/25/40/55 分通知与健康检查，整点媒体留存与备份。
+  // Workers 免费版全账户最多 5 条 Cron 触发器，多个站共用一个账户时每站只占这 1 条，不要再加表达式
   "triggers": { "crons": ["*/5 * * * *"] }
 }

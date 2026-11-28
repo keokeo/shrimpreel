@@ -8,6 +8,7 @@
 // 可选：--brand（默认 "<keyword> AI"）--logo（默认首字母）--slug（默认 keyword 的 kebab-case）
 //       --name（Worker 与 D1/R2/Queue 前缀，默认 slug）--email（默认 support@<domain>）
 //       --platform（默认不变）--date（站点与文章的 publishedAt/updatedAt，默认今天）
+//       --ratelimit-base（ratelimit namespace_id 的起始值，默认按 --name 派生；同账户里已有站点占用同一段时手动指定）
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { site } from '../src/config/site.ts'
@@ -140,12 +141,15 @@ wrangler = wrangler.replace(/("binding": "KV", "id": )"(?!0{32})[^"]+"/, (_, p) 
   changes.push(`${wranglerFile}  KV id 重置为占位值`)
   return `${p}"00000000000000000000000000000000"`
 })
-// Rate Limiting 的 namespace_id 在同一账号内要唯一：按项目名派生一段，避免多个站点共用计数
-const base = 1000 + (parseInt(createHash('sha256').update(name).digest('hex').slice(0, 8), 16) % 8000) * 10
+// Rate Limiting 的 namespace_id 在同一 Cloudflare 账户内要唯一：多个站点共用一个账户时，相同的 namespace_id 会共用计数，
+// 一个站被刷会把另一个站的登录、上传一起限住。默认按项目名派生一段（每站 10 个号），也可以用 --ratelimit-base 指定
+const ratelimitBaseArg = arg('ratelimit-base')
+if (ratelimitBaseArg !== undefined && !/^[1-9]\d{0,8}$/.test(ratelimitBaseArg)) throw new Error(`--ratelimit-base 需为正整数：${ratelimitBaseArg}`)
+const base = ratelimitBaseArg !== undefined ? Number(ratelimitBaseArg) : 1000 + (parseInt(createHash('sha256').update(name).digest('hex').slice(0, 8), 16) % 8000) * 10
 let limiter = 0
 const beforeLimiters = wrangler
 wrangler = wrangler.replace(/"namespace_id": "\d+"/g, () => `"namespace_id": "${base + ++limiter}"`)
-if (wrangler !== beforeLimiters) changes.push(`${wranglerFile}  ${limiter} 个 ratelimit namespace_id → ${base + 1}–${base + limiter}`)
+if (wrangler !== beforeLimiters) changes.push(`${wranglerFile}  ${limiter} 个 ratelimit namespace_id → ${base + 1}–${base + limiter}（同账户内须唯一）`)
 // 交易邮件发件地址用新站域名（域名还要在 Email Service 完成 Onboard，见清单）
 wrangler = replaceOnce(wrangler, wranglerFile, `EMAIL_FROM = noreply@${domain}`, /("EMAIL_FROM": )"[^"]*"/, `$1"noreply@${domain}"`)
 // 模板自身的 workers.dev 预发配置，资源名属于模板，新站点不能沿用
@@ -208,6 +212,10 @@ console.log(`
    交易邮件：Dashboard → Compute > Email Service → Onboard Domain 添加 ${domain}（DNS 须托管在 Cloudflare）；
    发给任意收件人需 Workers Paid。EMAIL_FROM 已改为 noreply@${domain}；ADMIN_EMAILS 同时接收举报、留言提醒和系统告警。
 5. 支付商品：node scripts/waffo-setup.mjs --store STO_xxx --apply（先 test 店铺跑通再建 prod），把输出写进 WAFFO_PRODUCTS；webhook 指向 https://${domain}/api/webhooks/waffo。
-6. 本地验证：npm run typecheck && npm test && npm run test:e2e && npm run seo:check；部署前 npm run doctor（npm run deploy 会先跑）
+   同一 Cloudflare 账户下已有其他站点时：核对它们 wrangler.jsonc 的 ratelimits.namespace_id 不与 ${base + 1}–${base + limiter} 重叠，
+   重叠就加 --ratelimit-base <别的起始值> 重新运行（限流计数按 namespace_id 共享，冲突会让两个站互相限流）。
+   Workers 免费版：D1_BACKUP_MODE 改为 time-travel（不在 Cron 里全库导出）；triggers.crons 只保留 1 条 */5（全账户最多 5 条 Cron 触发器）。
+6. 本地验证：npm run typecheck && npm test && npm run test:e2e && npm run seo:check；部署前 npm run doctor（npm run deploy 会先跑，
+   并用 npm run build:release 预渲染营销页，见 README“发布构建”）
 7. 上线后：npm run seo:check -- --base https://${domain} --production；Search Console 与 Bing Webmaster 验证并提交 https://${domain}/sitemap.xml；
    如配置了 site.seo.indexNowKey：npm run seo:indexnow -- --submit`)

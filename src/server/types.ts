@@ -17,6 +17,8 @@ export interface UserRow {
   signup_campaign: string | null
   signup_device: string | null
   attribution: string | null // JSON：first/last touch
+  signup_ip_hash?: string | null // 注册网段加盐哈希（anti-abuse.ts）
+  bonus_email_hash?: string | null // 领过注册赠送的规范化邮箱加盐哈希
   created_at: string
   last_login_at: string | null
 }

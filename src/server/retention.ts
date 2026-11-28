@@ -3,7 +3,10 @@ import { site } from '#/config/site'
 const DAY_MS = 86400_000
 // 手机传图中转对象（handoff.ts）：没被取走的最长保留 1 小时
 export const HANDOFF_PREFIX = 'handoff/'
-export const HANDOFF_MAX_AGE_MS = 60 * 60_000
+// 扫码二维码的有效期：手机在这段时间内传图；传上来的照片同样只在上传后这段时间内能被桌面取走（handoff.ts 实时校验，不依赖 Cron）
+export const HANDOFF_TTL_MS = 10 * 60_000
+// 中转对象的物理留存上限：token 有效期 + 照片可取窗口。Cron 每 5 分钟清一次（jobs.ts 的 jobSweep），最长约 25 分钟
+export const HANDOFF_MAX_AGE_MS = 2 * HANDOFF_TTL_MS
 // D1 单条语句最多绑定 100 个参数；每轮每类最多处理这么多，Cron 每 5 分钟跑一次足够消化
 const BATCH = 90
 

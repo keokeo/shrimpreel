@@ -1,15 +1,14 @@
 import handler from '@tanstack/react-start/server-entry'
 import { site } from './config/site'
 import { regionalConsentDefault } from './lib/consent'
-import { runHealthCheck } from './server/alerts'
 import { app } from './server/app'
-import { runDailyBackup } from './server/backup'
+import { cronTasks, runCronTasks } from './server/cron'
 import { PERMISSIONS_POLICY, contentSecurityPolicy, createNonce, cspHeaderName } from './server/csp'
-import { handleDeadLetterBatch, handleQueueBatch, runScheduledMaintenance } from './server/jobs'
+import { handleDeadLetterBatch, handleQueueBatch } from './server/jobs'
 import { handleDemoVideoRequest } from './server/media'
-import { runNotificationCron } from './server/notifications'
+import { PRERENDER_PREFIX, servePrerendered } from './server/prerender'
 import { reportPvuvCrawlerHit } from './server/pvuv'
-import { isSeoPath } from './server/seo'
+import { applyIndexingHeaders, canonicalSiteRedirect, isSeoPath } from './server/seo'
 import { SHARE_PAGE, loadShare, shareHttpStatus } from './server/shares'
 import { handleUmamiProxy } from './server/umami'
 import { isProduction } from './server/util'
@@ -31,6 +30,9 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     const url = new URL(request.url)
     const { pathname } = url
+    // 正式域名规范化：www 别名、http → https://<site.domain>，一步 301（顺带去尾斜杠），见 server/seo.ts
+    const canonical = request.method === 'GET' || request.method === 'HEAD' ? canonicalSiteRedirect(env, url) : null
+    if (canonical) return withSecurityHeaders(Response.redirect(canonical.toString(), 301), env, canonical)
     // Umami 同域代理（/s/script.js、/s/api/send）：不走页面和 API 逻辑
     const umami = handleUmamiProxy(request, env)
     if (umami) return withSecurityHeaders(await umami, env, url)
@@ -55,8 +57,23 @@ export default {
     if (isProduction(env) && MOCK_CHECKOUT_PAGE.test(pathname)) {
       return withSecurityHeaders(new Response('Not found', { status: 404, headers: { 'X-Robots-Tag': 'noindex' } }), env, url)
     }
+    // 预渲染模板只供 Worker 内部读取（run_worker_first 把这个前缀交给 Worker），不对外提供，避免重复内容
+    if (pathname.startsWith(PRERENDER_PREFIX)) {
+      return withSecurityHeaders(new Response('Not found', { status: 404, headers: { 'X-Robots-Tag': 'noindex' } }), env, url)
+    }
     // 页面请求生成 CSP nonce，经请求上下文交给 router（src/router.tsx 的 ssr.nonce），内联脚本都会带上它
     const nonce = toHono ? undefined : createNonce()
+    // 营销页：读构建时预渲染的 HTML，填入本次 nonce 和地区同意默认值，不跑 SSR（见 server/prerender.ts）；没有预渲染文件时继续 SSR
+    if (nonce) {
+      const prerendered = await servePrerendered(request, env, url, nonce, regionalConsentDefault(request.headers.get('cf-ipcountry')))
+      if (prerendered) {
+        // 预渲染页同样上报爬虫访问（与下方 SSR 分支一致），否则营销页的爬虫命中会全部漏掉
+        const crawlerHit = reportPvuvCrawlerHit(request, env, url, prerendered.status)
+        if (crawlerHit) ctx.waitUntil(crawlerHit)
+        if (import.meta.env.DEV) await drainUnreadBody(request)
+        return withSecurityHeaders(prerendered, env, url, nonce)
+      }
+    }
     // 分享页：先查好数据交给页面渲染 OG 标签，失效的链接返回 404/410；页面一律 noindex（用户内容不进搜索引擎）
     const shareId = !toHono && request.method === 'GET' ? pathname.match(SHARE_PAGE)?.[1] : undefined
     const share = shareId !== undefined ? await loadShare(env, shareId) : undefined
@@ -83,11 +100,9 @@ export default {
     else await handleQueueBatch(batch, env)
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(runScheduledMaintenance(env))
-    ctx.waitUntil(runNotificationCron(env))
-    ctx.waitUntil(runHealthCheck(env).catch((error) => console.error('[alert] health check failed', error)))
-    ctx.waitUntil(runDailyBackup(env).catch((error) => console.error('[alert] d1 backup failed', error)))
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    // 按触发它的 cron 表达式和 UTC 分钟错峰分派（见 server/cron.ts）：每次调用只做一类重任务，控制单次 CPU
+    for (const task of runCronTasks(env, cronTasks(controller.cron, controller.scheduledTime))) ctx.waitUntil(task)
   },
 } satisfies ExportedHandler<Env, VideoJobMessage>
 
@@ -102,6 +117,7 @@ function withSecurityHeaders(response: Response, env: Env, url: URL, nonce?: str
   // 101/WebSocket 等特殊响应不能重建
   if (response.status === 101) return response
   const headers = new Headers(response.headers)
+  applyIndexingHeaders(headers, env, url, response.status)
   for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
     if (!headers.has(key)) headers.set(key, value)
   }

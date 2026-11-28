@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { REQUIRED_BINDINGS, checkConfig, type ConfigInput } from '#/server/config-health'
+import { REQUIRED_BINDINGS, canonicalSiteOrigin, checkConfig, normalizeHostname, normalizedUrlOrigin, type ConfigInput } from '#/server/config-health'
+import { isIndexable } from '#/server/util'
 import { sellingPlans, site } from '#/config/site'
 import { configBindings, findDirtyFiles, findSiteTodos, parsePendingMigrations, parseSecretNames, readWranglerConfig, runDoctor } from '../../scripts/doctor.mjs'
 
@@ -47,9 +48,44 @@ function ready(overrides: { vars?: Record<string, string>; secrets?: ConfigInput
 const keys = (input: ConfigInput) => checkConfig(input).map((i) => `${i.level}:${i.key}`)
 
 describe('checkConfig', () => {
-  it('完整的生产配置没有任何报告；www 子域名和发信子域名算同一站点', () => {
+  it('完整的生产配置没有任何报告；SITE_URL 结尾的斜杠不算差异，发信子域名算同一站点', () => {
     expect(checkConfig(ready())).toEqual([])
-    expect(checkConfig(ready({ vars: { SITE_URL: 'https://www.moonhop.ai' } }))).toEqual([])
+    expect(checkConfig(ready({ vars: { SITE_URL: 'https://moonhop.ai/' } }))).toEqual([])
+    expect(checkConfig(ready({ vars: { EMAIL_FROM: 'noreply@mail.moonhop.ai' } }))).toEqual([])
+  })
+
+  it('正式站 SITE_URL 的 origin 不是 https://<site.domain>（www、端口）时报 error：否则全站 noindex、robots 禁止抓取', () => {
+    for (const url of ['https://www.moonhop.ai', 'https://moonhop.ai:8443', 'https://WWW.moonhop.ai/']) {
+      const issues = checkConfig(ready({ vars: { SITE_URL: url } }))
+      expect(issues.map((i) => `${i.level}:${i.key}`), url).toEqual(['error:SITE_URL'])
+      expect(issues[0]!.message).toContain('noindex')
+    }
+    // http 本来就被拒绝；预发用 workers.dev 地址，不受这条约束
+    expect(keys(ready({ vars: { SITE_URL: 'http://moonhop.ai' } }))).toEqual(['error:SITE_URL'])
+    expect(keys(ready({ vars: { APP_ENV: 'staging', SITE_URL: 'https://shrimp-staging.dev-team.workers.dev' } })).filter((k) => k.endsWith(':SITE_URL'))).toEqual([])
+  })
+
+  it('域名大小写与末尾点号在 config-health 和 isIndexable 里口径完全一致（混合大小写如 Example.COM 不会全站 noindex）', () => {
+    expect(normalizeHostname(' Example.COM. ')).toBe('example.com')
+    expect(canonicalSiteOrigin('Example.COM.')).toBe('https://example.com')
+    expect(normalizedUrlOrigin('https://Example.COM./pricing')).toBe('https://example.com')
+    expect(normalizedUrlOrigin('https://Example.COM:8443/')).toBe('https://example.com:8443')
+
+    const mixedDomain = 'MoonHop.AI'
+    const mixedTrailing = 'MoonHop.AI.'
+    for (const [siteDomain, siteUrl, reqUrl, expectedIndexable] of [
+      [mixedDomain, 'https://moonhop.ai', 'https://moonhop.ai/pricing', true],
+      [mixedDomain, 'https://MOONHOP.AI/', 'https://MoonHop.AI/pricing', true],
+      [mixedTrailing, 'https://MoonHop.AI./', 'https://moonhop.ai./pricing', true],
+      [mixedDomain, 'https://www.MoonHop.AI', 'https://www.moonhop.ai/pricing', false],
+      [mixedDomain, 'https://MoonHop.AI:8443', 'https://moonhop.ai:8443/pricing', false],
+    ] as const) {
+      const issues = checkConfig({ ...ready({ vars: { SITE_URL: siteUrl } }), siteDomain })
+      expect(issues.filter((i) => i.key === 'SITE_URL'), `${siteDomain} ${siteUrl}`).toEqual(
+        expectedIndexable ? [] : [expect.objectContaining({ level: 'error', key: 'SITE_URL' })],
+      )
+      expect(isIndexable({ APP_ENV: 'production', SITE_URL: siteUrl }, reqUrl, siteDomain), `${siteDomain} ${reqUrl}`).toBe(expectedIndexable)
+    }
   })
 
   it('风格指定的视频服务商要有各自的密钥；和 VIDEO_PROVIDER 相同的不重复报，未知的报错', () => {
