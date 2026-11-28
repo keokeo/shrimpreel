@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { REQUIRED_BINDINGS, checkConfig, type ConfigInput } from '#/server/config-health'
+import { REQUIRED_BINDINGS, canonicalSiteOrigin, checkConfig, normalizeHostname, normalizedUrlOrigin, type ConfigInput } from '#/server/config-health'
+import { isIndexable } from '#/server/util'
 import { sellingPlans, site } from '#/config/site'
 import { configBindings, findDirtyFiles, findSiteTodos, parsePendingMigrations, parseSecretNames, readWranglerConfig, runDoctor } from '../../scripts/doctor.mjs'
 
@@ -62,6 +63,29 @@ describe('checkConfig', () => {
     // http 本来就被拒绝；预发用 workers.dev 地址，不受这条约束
     expect(keys(ready({ vars: { SITE_URL: 'http://moonhop.ai' } }))).toEqual(['error:SITE_URL'])
     expect(keys(ready({ vars: { APP_ENV: 'staging', SITE_URL: 'https://shrimp-staging.dev-team.workers.dev' } })).filter((k) => k.endsWith(':SITE_URL'))).toEqual([])
+  })
+
+  it('域名大小写与末尾点号在 config-health 和 isIndexable 里口径完全一致（混合大小写如 Example.COM 不会全站 noindex）', () => {
+    expect(normalizeHostname(' Example.COM. ')).toBe('example.com')
+    expect(canonicalSiteOrigin('Example.COM.')).toBe('https://example.com')
+    expect(normalizedUrlOrigin('https://Example.COM./pricing')).toBe('https://example.com')
+    expect(normalizedUrlOrigin('https://Example.COM:8443/')).toBe('https://example.com:8443')
+
+    const mixedDomain = 'MoonHop.AI'
+    const mixedTrailing = 'MoonHop.AI.'
+    for (const [siteDomain, siteUrl, reqUrl, expectedIndexable] of [
+      [mixedDomain, 'https://moonhop.ai', 'https://moonhop.ai/pricing', true],
+      [mixedDomain, 'https://MOONHOP.AI/', 'https://MoonHop.AI/pricing', true],
+      [mixedTrailing, 'https://MoonHop.AI./', 'https://moonhop.ai./pricing', true],
+      [mixedDomain, 'https://www.MoonHop.AI', 'https://www.moonhop.ai/pricing', false],
+      [mixedDomain, 'https://MoonHop.AI:8443', 'https://moonhop.ai:8443/pricing', false],
+    ] as const) {
+      const issues = checkConfig({ ...ready({ vars: { SITE_URL: siteUrl } }), siteDomain })
+      expect(issues.filter((i) => i.key === 'SITE_URL'), `${siteDomain} ${siteUrl}`).toEqual(
+        expectedIndexable ? [] : [expect.objectContaining({ level: 'error', key: 'SITE_URL' })],
+      )
+      expect(isIndexable({ APP_ENV: 'production', SITE_URL: siteUrl }, reqUrl, siteDomain), `${siteDomain} ${reqUrl}`).toBe(expectedIndexable)
+    }
   })
 
   it('风格指定的视频服务商要有各自的密钥；和 VIDEO_PROVIDER 相同的不重复报，未知的报错', () => {

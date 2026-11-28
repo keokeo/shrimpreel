@@ -205,6 +205,24 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         refundAmountCents: displayToMinor(data.refundedAmount ?? data.amount, currency),
         originalAmountCents: displayToMinor(data.originalChargedAmount ?? record(data.originalPayment).total, currency),
       }
+    case 'refund.failed':
+    case 'refund.rejected':
+    case 'refund_ticket.failed':
+    case 'refund_ticket.rejected': {
+      const status: 'failed' | 'rejected' =
+        eventType.endsWith('.rejected') || str(data.status)?.toLowerCase() === 'rejected' ? 'rejected' : 'failed'
+      return {
+        kind: 'refund_failed',
+        eventId,
+        eventType,
+        orderId,
+        providerPaymentId: str(data.paymentId),
+        refundId: str(data.refundId),
+        ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id),
+        status,
+        reason: str(data.reason) ?? str(data.failureReason) ?? str(data.message),
+      }
+    }
     default: {
       const subscriptionId = str(data.orderId)
       if (eventType.startsWith('subscription.') && subscriptionId) {

@@ -157,11 +157,26 @@ async function loadStored(db: D1Database) {
   return stored
 }
 
+// KV 只是缓存：读、写失败（限额、短暂故障、坏 JSON）都不能让注册、登录、下单等入口 500。
+// 读失败回退 D1；D1 也失败时用 site.ts 的默认值（DEFAULT_SETTINGS），只记日志，不回写缓存
 export async function getSettings(env: Env): Promise<RuntimeSettings> {
-  let stored = await env.KV.get<Record<string, unknown>>(CACHE_KEY, { type: 'json', cacheTtl: 60 })
-  if (!stored) {
+  let stored: Record<string, unknown> | null = null
+  try {
+    stored = await env.KV.get<Record<string, unknown>>(CACHE_KEY, { type: 'json', cacheTtl: 60 })
+  } catch (error) {
+    console.warn('[settings] KV read failed, falling back to D1', error instanceof Error ? error.name : 'error')
+  }
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) return mergeSettings(stored)
+  try {
     stored = await loadStored(env.DB)
+  } catch (error) {
+    console.error('[settings] D1 read failed, using defaults', error instanceof Error ? error.message : 'error')
+    return mergeSettings({})
+  }
+  try {
     await env.KV.put(CACHE_KEY, JSON.stringify(stored))
+  } catch (error) {
+    console.warn('[settings] KV write failed', error instanceof Error ? error.name : 'error')
   }
   return mergeSettings(stored)
 }
@@ -257,7 +272,11 @@ export function registerSettingsAdminRoutes(routes: Hono<AppContext>) {
     }
     if (statements.length > 0) {
       await db.batch(statements)
-      await c.env.KV.put(CACHE_KEY, JSON.stringify(await loadStored(db)))
+      try {
+        await c.env.KV.put(CACHE_KEY, JSON.stringify(await loadStored(db)))
+      } catch (error) {
+        console.warn('[settings] KV cache refresh failed after save', error instanceof Error ? error.name : 'error')
+      }
       await audit(c.env, admin, 'settings.update', 'settings', 'runtime', changes)
     }
     return c.json(await adminView(c.env))

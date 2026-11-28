@@ -7,11 +7,12 @@ import { GENERATION_ID_PATTERN } from '#/lib/xmp'
 import { exportFileName, exportUserData } from './account-export'
 import { adminRoutes } from './admin'
 import { runHealthCheck } from './alerts'
-import { userHasPaidOrder } from './anti-abuse'
+import { bonusEmailHash, userHasPaidOrder } from './anti-abuse'
 import { backupDatabase } from './backup'
 import { classifyTouch, deviceFromUserAgent, requestAttribution, sanitizeTouch } from './attribution'
 import { deletedEmailHash, endSession, loadSessionUser, publicUser, startSession, upsertUser } from './auth'
 import { CLIENT_ERROR_PATH, summarizeClientError } from './client-error'
+import { normalizedUrlOrigin } from './config-health'
 import { clawbackStatements, expireStatements, ledgerStatements } from './credits'
 import { consentText } from './consent'
 import { CSP_REPORT_PATH, summarizeCspReports } from './csp'
@@ -81,8 +82,9 @@ app.use('/api/*', async (c, next) => {
   const external = c.req.path.startsWith('/api/webhooks/') || c.req.path === CSP_REPORT_PATH || c.req.path === CLIENT_ERROR_PATH
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !external) {
     const origin = c.req.header('origin')
-    const allowed = [new URL(c.req.url).origin, new URL(c.env.SITE_URL).origin]
-    if (!origin || !allowed.includes(origin)) throw new ApiError(403, 'bad_origin')
+    const reqOrigin = origin ? normalizedUrlOrigin(origin) : null
+    const allowed = [normalizedUrlOrigin(c.req.url), normalizedUrlOrigin(c.env.SITE_URL)].filter(Boolean)
+    if (!reqOrigin || !allowed.includes(reqOrigin)) throw new ApiError(403, 'bad_origin')
   }
   c.set('user', external ? null : await loadSessionUser(c))
   await next()
@@ -939,6 +941,10 @@ app.delete('/api/account', async (c) => {
     } while (cursor)
   }
   const db = c.env.DB
+  const deletedAt = nowIso()
+  // 留存规范化后的邮箱哈希（存量老用户没有 bonus_email_hash 时在匿名化前按原邮箱即时算出），
+  // 防止注销后换 +tag 或 Gmail 点号别名再次领取注册赠送
+  const canonicalBonusHash = user.bonus_email_hash ?? (await bonusEmailHash(c.env, user.email))
   await db.batch([
     db.prepare('DELETE FROM generations WHERE user_id = ?').bind(user.id),
     db.prepare('DELETE FROM uploads WHERE user_id = ?').bind(user.id),
@@ -955,8 +961,13 @@ app.delete('/api/account', async (c) => {
       )
       .bind(`deleted+${user.id}@deleted.invalid`, user.id),
     db
-      .prepare('INSERT OR IGNORE INTO deleted_accounts (email_hash, deleted_at) VALUES (?, ?)')
-      .bind(await deletedEmailHash(c.env, user.email), nowIso()),
+      .prepare(
+        `INSERT INTO deleted_accounts (email_hash, bonus_email_hash, deleted_at) VALUES (?, ?, ?)
+         ON CONFLICT (email_hash) DO UPDATE SET
+           bonus_email_hash = COALESCE(deleted_accounts.bonus_email_hash, excluded.bonus_email_hash),
+           deleted_at = excluded.deleted_at`,
+      )
+      .bind(await deletedEmailHash(c.env, user.email), canonicalBonusHash, deletedAt),
   ])
   await endSession(c)
   await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run()

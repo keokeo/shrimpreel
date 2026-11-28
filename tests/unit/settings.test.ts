@@ -98,6 +98,31 @@ describe('读取与每日上限（SQLite）', () => {
     expect(fresh.signupBonusValidDays).toBe(site.signupBonusValidDays)
   })
 
+  it('共享 KV 读写抛错或返回非对象时回退 D1；D1 也失败时安全回退默认值', async () => {
+    store('signupBonusCredits', '7')
+    const throwingKv = {
+      get: async () => {
+        throw new Error('KV GET failed: 429 Too Many Requests')
+      },
+      put: async () => {
+        throw new Error('KV PUT failed: quota exceeded')
+      },
+    } as unknown as KVNamespace
+    expect((await getSettings({ DB: db, KV: throwingKv } as unknown as Env)).signupBonusCredits).toBe(7)
+
+    // KV 存了非对象 JSON（如数组/数字）时不能当作配置对象，应回退 D1
+    kv.store.set('settings:v1', JSON.stringify(['bad']))
+    expect((await getSettings(env())).signupBonusCredits).toBe(7)
+
+    // KV 与 D1 同时故障时降级到 site.ts 默认值，不抛 500
+    const brokenDb = {
+      prepare: () => {
+        throw new Error('D1_ERROR: unavailable')
+      },
+    } as unknown as D1Database
+    expect(await getSettings({ DB: brokenDb, KV: throwingKv } as unknown as Env)).toEqual(DEFAULT_SETTINGS)
+  })
+
   it('每日上限按 UTC 自然日计数；超出时整个 batch 回滚，昨天的不算', async () => {
     const now = '2026-10-21T23:59:00.000Z'
     await run([generation('2026-10-20T23:59:59.999Z')])

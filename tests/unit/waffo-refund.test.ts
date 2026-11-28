@@ -1,7 +1,10 @@
 import { createHash, createVerify, generateKeyPairSync } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createWaffoProvider } from '#/server/payments/waffo'
+import { processPaymentEvent, requestProviderRefund } from '#/server/orders'
+import { createWaffoProvider, normalizeWaffoEvent } from '#/server/payments/waffo'
 import { WAFFO_REFUND_TIMEOUT_MS, submitWaffoMerchantRefund } from '#/server/payments/waffo-refund'
+import { d1Shim, kvShim, migrate } from './d1-sqlite'
 
 // 商户退款：SDK 0.27 没有商户退款资源，保留原有的签名请求（refund-ticket/create-ticket）。
 // 不能改用买家退款 API：那边要走买家申请 + 审批，会改变“商户发起即提交”的语义
@@ -108,5 +111,85 @@ describe('submitWaffoMerchantRefund', () => {
     const provider = createWaffoProvider({ WAFFO_MERCHANT_ID: MERCHANT, WAFFO_PRIVATE_KEY: privateKey } as unknown as Env)
     expect(await provider.refund!({ ...input })).toEqual({ refundId: null, ticketId: 'TKT_9', status: 'processing' })
     expect(calls[0]!.url.endsWith(PATH)).toBe(true)
+  })
+
+  it('不同 attemptKey 生成新的幂等键与外部单号；相同 attemptKey 复用同一组键值', async () => {
+    const { privateKey } = keyPair('pkcs8')
+    const calls = stubFetch(() => new Response(JSON.stringify({ data: { ticket: { id: 'TKT_1' } } }), { status: 200 }))
+    await submitWaffoMerchantRefund(MERCHANT, privateKey, { ...input, attemptKey: 'rfa_1' })
+    await submitWaffoMerchantRefund(MERCHANT, privateKey, { ...input, attemptKey: 'rfa_1' })
+    await submitWaffoMerchantRefund(MERCHANT, privateKey, { ...input, attemptKey: 'rfa_2' })
+    expect(calls[0]!.headers.get('x-idempotency-key')).toBe(calls[1]!.headers.get('x-idempotency-key'))
+    expect(calls[2]!.headers.get('x-idempotency-key')).not.toBe(calls[0]!.headers.get('x-idempotency-key'))
+    expect(JSON.parse(calls[0]!.body).refundTicketMerchantExternalId).toBe('ord_1:330:rfa_1')
+    expect(JSON.parse(calls[2]!.body).refundTicketMerchantExternalId).toBe('ord_1:330:rfa_2')
+  })
+
+  it('进行中退款网络超时重试复用同一幂等键；已受理退款异步失败/被拒后，同金额新尝试使用新幂等键', async () => {
+    const sqlite = new DatabaseSync(':memory:')
+    sqlite.exec('PRAGMA foreign_keys = ON')
+    migrate(sqlite)
+    const now = '2026-11-20T08:00:00.000Z'
+    sqlite.prepare(`INSERT INTO users (id, email, credits, status, created_at) VALUES ('usr_1', 'u@example.com', 10, 'active', ?)`).run(now)
+    sqlite
+      .prepare(
+        `INSERT INTO orders (id, user_id, provider, package_id, credits, amount_cents, currency, status, provider_payment_id, paid_amount_cents, paid_currency, paid_at, created_at, updated_at)
+         VALUES ('ord_1', 'usr_1', 'waffo', 'starter', 10, 990, 'USD', 'paid', 'PAY_1', 990, 'USD', ?, ?, ?)`,
+      )
+      .run(now, now, now)
+    const db = d1Shim(sqlite) as unknown as D1Database
+    const { privateKey } = keyPair('pkcs8')
+    const env = { DB: db, KV: kvShim(), WAFFO_MERCHANT_ID: MERCHANT, WAFFO_PRIVATE_KEY: privateKey } as unknown as Env
+    const provider = createWaffoProvider(env)
+    const order = { id: 'ord_1', package_id: 'starter' }
+    const req = { providerPaymentId: 'PAY_1', amountCents: 330, fullAmount: false, currency: 'USD', reason: 'customer request' }
+
+    const calls: Call[] = []
+    let mode: 'timeout' | 'tkt1' | 'tkt2' | 'tkt3' = 'timeout'
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers), body: String(init.body) })
+      if (mode === 'timeout') throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      const id = mode === 'tkt1' ? 'TKT_1' : mode === 'tkt2' ? 'TKT_2' : 'TKT_3'
+      return new Response(JSON.stringify({ data: { ticket: { id, status: 'pending' } } }), { status: 200 })
+    })
+
+    // 路径 1：首次调用网络超时（504），随后同金额重试必须复用同一个 attemptId、幂等键与外部单号
+    await expect(requestProviderRefund(db, order, provider, req)).rejects.toMatchObject({ status: 504, code: 'payment_provider_timeout' })
+    mode = 'tkt1'
+    const firstAccepted = await requestProviderRefund(db, order, provider, req)
+    expect(firstAccepted.ticketId).toBe('TKT_1')
+    expect(calls).toHaveLength(2)
+    expect(calls[1]!.headers.get('x-idempotency-key')).toBe(calls[0]!.headers.get('x-idempotency-key'))
+    expect(JSON.parse(calls[1]!.body).refundTicketMerchantExternalId).toBe(JSON.parse(calls[0]!.body).refundTicketMerchantExternalId)
+
+    // 路径 2a：TKT_1 被 Waffo 异步终结为 refund.failed 后，再发起同金额退款必须更换新幂等键与外部单号
+    const failEvent = normalizeWaffoEvent({
+      eventId: 'evt_rf_fail_1',
+      eventType: 'refund.failed',
+      data: { paymentId: 'PAY_1', ticketId: 'TKT_1', reason: 'issuer declined' },
+    })
+    expect(failEvent).toMatchObject({ kind: 'refund_failed', status: 'failed', ticketId: 'TKT_1' })
+    expect(await processPaymentEvent(env, 'waffo', failEvent, '{}')).toMatchObject({ status: 'processed', orderId: 'ord_1' })
+
+    mode = 'tkt2'
+    const secondAccepted = await requestProviderRefund(db, order, provider, req)
+    expect(secondAccepted.ticketId).toBe('TKT_2')
+    expect(secondAccepted.attemptId).not.toBe(firstAccepted.attemptId)
+    expect(calls[2]!.headers.get('x-idempotency-key')).not.toBe(calls[1]!.headers.get('x-idempotency-key'))
+    expect(JSON.parse(calls[2]!.body).refundTicketMerchantExternalId).not.toBe(JSON.parse(calls[1]!.body).refundTicketMerchantExternalId)
+
+    // 路径 2b：TKT_2 异步终结为 refund_ticket.rejected 后，第三次同金额尝试同样获得新幂等键
+    const rejectEvent = normalizeWaffoEvent({
+      eventId: 'evt_rf_rej_2',
+      eventType: 'refund_ticket.rejected',
+      data: { paymentId: 'PAY_1', refundTicketId: 'TKT_2', message: 'rejected by risk' },
+    })
+    expect(rejectEvent).toMatchObject({ kind: 'refund_failed', status: 'rejected', ticketId: 'TKT_2' })
+    expect(await processPaymentEvent(env, 'waffo', rejectEvent, '{}')).toMatchObject({ status: 'processed', orderId: 'ord_1' })
+
+    mode = 'tkt3'
+    const thirdAccepted = await requestProviderRefund(db, order, provider, req)
+    expect(thirdAccepted.ticketId).toBe('TKT_3')
+    expect(new Set([calls[1]!.headers.get('x-idempotency-key'), calls[2]!.headers.get('x-idempotency-key'), calls[3]!.headers.get('x-idempotency-key')]).size).toBe(3)
   })
 })

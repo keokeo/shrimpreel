@@ -11,7 +11,9 @@ import {
   signupIpHash,
   userHasPaidOrder,
 } from '#/server/anti-abuse'
+import { app } from '#/server/app'
 import { upsertUser, type SignInProfile } from '#/server/auth'
+import { sha256Hex } from '#/server/util'
 import { d1Shim, kvShim, migrate } from './d1-sqlite'
 
 const SECRET = 'unit-test-session-secret-0123456789abcdef'
@@ -209,20 +211,34 @@ describe('并发与故障降级', () => {
     expect(ctx.sqlite.prepare('SELECT COUNT(*) AS n FROM credit_guard').get()).toEqual({ n: 0 })
   })
 
-  it('KV 读写都抛错时登录照常成功：读失败回退 D1 计数，写失败只记日志', async () => {
-    const kv = ctx.env.KV as unknown as { get: (key: string, options?: unknown) => Promise<unknown>; put: (key: string, value: string) => Promise<void> }
-    const realGet = kv.get.bind(kv)
-    kv.get = async (key: string, options?: unknown) => {
-      if (key.startsWith('signup-ip:')) throw new Error('KV GET failed: 429 Too Many Requests')
-      return realGet(key, options)
+  it('共享 KV 全部读写抛错（含 settings:v1 与 signup-ip:*）时完整注册入口照常成功，不返回 500', async () => {
+    // 把配置写进 D1（不依赖 KV 缓存），模拟整个 KV 命名空间故障
+    ctx.sqlite.prepare(`INSERT INTO settings (key, value, updated_at) VALUES ('signupBonusCredits', '5', '2026-01-01')`).run()
+    const kv = ctx.env.KV as unknown as { get: () => Promise<unknown>; put: () => Promise<void> }
+    kv.get = async () => {
+      throw new Error('KV GET failed: 429 Too Many Requests')
     }
     kv.put = async () => {
-      throw new Error('KV PUT failed')
+      throw new Error('KV PUT failed: 429 Too Many Requests')
     }
+    const appEnv = { ...ctx.env, APP_ENV: 'development', SITE_URL: 'http://localhost' } as unknown as Env
+    // 走完整 HTTP 注册入口（/api/auth/dev-login）
+    const res = await app.fetch(
+      new Request('http://localhost/api/auth/dev-login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://localhost' },
+        body: JSON.stringify({ email: 'kv-full-outage@example.com', name: 'Outage' }),
+      }),
+      appEnv,
+    )
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { user: { id: string; credits: number } }
+    expect(body.user.credits).toBe(5)
+
+    // 同网段 24 小时上限在 KV 全挂时仍按 D1 计数生效
     const ip = '198.51.100.88'
     const results: number[] = []
     for (let i = 0; i < MAX_SIGNUP_BONUSES_PER_IP_24H + 1; i++) results.push(credits((await upsertUser(ctx.env, profile(`kv-down-${i}@example.com`, ip))).id))
-    // KV 不可用时仍按 D1 计数执行上限
     expect(results).toEqual([...Array(MAX_SIGNUP_BONUSES_PER_IP_24H).fill(5), 0])
   })
 
@@ -268,6 +284,55 @@ describe('升级前的老用户（bonus_email_hash 为空）', () => {
     expect(credits((await upsertUser(ctx.env, profile('no.bonus+x@gmail.com', null))).id)).toBe(5)
     expect(credits((await upsertUser(ctx.env, profile('firstlast@corp.example', null))).id)).toBe(5)
     expect(credits((await upsertUser(ctx.env, profile('first.last@other.example', null))).id)).toBe(5)
+  })
+
+  it('历史领分用户（无 bonus_email_hash）注销账号后，用 +tag 或 Gmail 去点别名重新注册只能拿到 0 免费积分', async () => {
+    legacyUser('usr_legacy_del', 'Old.User@gmail.com', true)
+    // 建立会话并走真实 DELETE /api/account 注销路径
+    const token = 'legacy-session-token-123'
+    const future = new Date(Date.now() + 86400_000).toISOString()
+    ctx.sqlite
+      .prepare(`INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, 'usr_legacy_del', ?, ?)`)
+      .run(await sha256Hex(token), future, NOW)
+    const media = {
+      list: async () => ({ objects: [], truncated: false }),
+      delete: async () => {},
+    }
+    const appEnv = { ...ctx.env, APP_ENV: 'development', SITE_URL: 'http://localhost', MEDIA: media } as unknown as Env
+    const delRes = await app.fetch(
+      new Request('http://localhost/api/account', {
+        method: 'DELETE',
+        headers: { origin: 'http://localhost', cookie: `sid=${token}` },
+      }),
+      appEnv,
+    )
+    expect(delRes.status).toBe(200)
+    // users.email 已被匿名化，但 deleted_accounts 留存了规范化邮箱哈希
+    const anonymized = ctx.sqlite.prepare('SELECT email, status FROM users WHERE id = ?').get('usr_legacy_del') as { email: string; status: string }
+    expect(anonymized).toEqual({ email: 'deleted+usr_legacy_del@deleted.invalid', status: 'deleted' })
+    const expectedHash = await bonusEmailHash(ctx.env, 'Old.User@gmail.com')
+    const saved = ctx.sqlite.prepare('SELECT bonus_email_hash FROM deleted_accounts WHERE bonus_email_hash = ?').get(expectedHash)
+    expect(saved).toEqual({ bonus_email_hash: expectedHash })
+
+    // 用 +tag、Gmail 去点、googlemail 别名重新注册，全部得 0 免费积分
+    for (const alias of ['olduser+promo@gmail.com', 'o.l.d.user@gmail.com', 'olduser@googlemail.com', 'Old.User@gmail.com']) {
+      expect(credits((await upsertUser(ctx.env, profile(alias, null))).id), alias).toBe(0)
+    }
+
+    // 同规范邮箱的另一个历史账号也注销时不会因唯一索引冲突失败
+    legacyUser('usr_legacy_del_2', 'olduser+old@gmail.com', true)
+    const token2 = 'legacy-session-token-456'
+    ctx.sqlite
+      .prepare(`INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, 'usr_legacy_del_2', ?, ?)`)
+      .run(await sha256Hex(token2), future, NOW)
+    const delRes2 = await app.fetch(
+      new Request('http://localhost/api/account', {
+        method: 'DELETE',
+        headers: { origin: 'http://localhost', cookie: `sid=${token2}` },
+      }),
+      appEnv,
+    )
+    expect(delRes2.status).toBe(200)
   })
 })
 

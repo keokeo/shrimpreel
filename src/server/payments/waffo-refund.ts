@@ -9,14 +9,19 @@ const REFUND_PATH = '/v1/actions/refund-ticket/create-ticket'
 export const WAFFO_REFUND_TIMEOUT_MS = 20_000
 
 export async function submitWaffoMerchantRefund(merchantId: string, privateKey: string, input: RefundRequest): Promise<RefundRequestResult> {
-  // 幂等键只由业务对象推出（订单、支付、金额），不带时间窗口：Waffo 每笔支付只能退一次（assertProviderRefundAllowed），
-  // 跨分钟的网络重试、超时后重点一次都命中同一个键，不会建出第二张退款单；外部单号同理
-  const idempotencyKey = await sha256Hex(`waffo-refund:${merchantId}:${input.orderId}:${input.providerPaymentId}:${input.amountCents}:${input.currency}`)
+  // 幂等键和外部单号由订单、支付、金额与本次退款尝试标识共同推出：
+  // - 同一笔进行中退款的网络超时、跨分钟重试复用同一 attemptKey，命中同一个键，不会建出第二张退款单；
+  // - 已受理的退款工单若异步终结为失败/被拒，新一次同金额尝试携带新的 attemptKey，避免 Waffo 重放旧工单的 2xx 响应而锁死
+  const attempt = input.attemptKey != null && String(input.attemptKey).trim() !== '' ? String(input.attemptKey).trim() : null
+  const externalId = attempt ? `${input.orderId}:${input.amountCents}:${attempt}` : `${input.orderId}:${input.amountCents}`
+  const idempotencyKey = await sha256Hex(
+    `waffo-refund:${merchantId}:${input.orderId}:${input.providerPaymentId}:${input.amountCents}:${input.currency}${attempt ? `:${attempt}` : ''}`,
+  )
   const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
     paymentId: input.providerPaymentId,
     reason: input.reason,
     requestedAmount: { amount: minorToDisplay(input.amountCents, input.currency), currency: input.currency },
-    refundTicketMerchantExternalId: `${input.orderId}:${input.amountCents}`,
+    refundTicketMerchantExternalId: externalId,
   }, { idempotencyKey })
   return { refundId: null, ticketId: ticket?.id ?? null, status: ticket?.status ?? 'processing' }
 }

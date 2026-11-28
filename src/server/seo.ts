@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { ARTICLES, DEFAULT_LOCALE, LOCALES, STYLES, formatPrice, localePath, sellingPlans, site, stylePhotoCount } from '#/config/site'
 import type { Style, StyleDuration } from '#/config/site'
 import { absoluteUrl, loadContent } from '#/lib/i18n'
+import { normalizeHostname } from './config-health'
 import type { AppContext } from './types'
 import { isIndexable } from './util'
 
@@ -37,16 +38,18 @@ export function applyIndexingHeaders(headers: Headers, env: Env, url: URL, statu
 
 // 正式域名的规范化跳转：www 别名、http 一步 301 到 https://<site.domain>，同时去掉页面尾斜杠（SEO 文件和 /api、/media、/i 保留原样）。
 // 只在 APP_ENV=production 且 SITE_URL 是 https://<site.domain> 时生效；staging 和 workers.dev 保留独立地址（由 applyIndexingHeaders 禁止收录）
-export function canonicalSiteRedirect(env: Env, url: URL) {
-  if (env.APP_ENV !== 'production' || ![site.domain, `www.${site.domain}`].includes(url.hostname)) return null
+export function canonicalSiteRedirect(env: Env, url: URL, siteDomain: string = site.domain) {
+  const domain = normalizeHostname(siteDomain)
+  const reqHost = normalizeHostname(url.hostname)
+  if (env.APP_ENV !== 'production' || !domain || ![domain, `www.${domain}`].includes(reqHost)) return null
   const target = new URL(url)
   target.protocol = 'https:'
-  target.host = site.domain
+  target.host = domain
   const keepSlash = isSeoPath(target.pathname) || target.pathname.startsWith('/api/') || target.pathname.startsWith('/media/') || target.pathname.startsWith('/i/')
   if (!keepSlash && target.pathname.length > 1 && target.pathname.endsWith('/')) {
     target.pathname = target.pathname.replace(/\/+$/, '') || '/'
   }
-  return isIndexable(env, target) && (target.origin !== url.origin || target.pathname !== url.pathname) ? target : null
+  return isIndexable(env, target, domain) && (target.origin !== url.origin || target.pathname !== url.pathname) ? target : null
 }
 
 // 单独调用 SEO 子路由（单元测试、Hono 直连）时也套上同样的收录保护，不依赖完整 Worker 的响应包装

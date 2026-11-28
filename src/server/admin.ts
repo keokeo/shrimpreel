@@ -5,7 +5,7 @@ import { emailConfig, retryEmail } from './email'
 import { audit, pageParams, publicGeneration, readJson, requireAdmin } from './http'
 import { failGeneration } from './jobs'
 import { serveR2Object } from './media'
-import { assertProviderRefundAllowed, localRefundKey, refundOrder } from './orders'
+import { assertProviderRefundAllowed, localRefundKey, refundOrder, requestProviderRefund } from './orders'
 import { notifyOrderPaid, notifyTakedownResolved } from './notifications'
 import { registerProbeAdminRoutes } from './probes'
 import { getOrderProvider } from './payments'
@@ -334,9 +334,7 @@ adminRoutes.post('/orders/:id/refund', async (c) => {
   if (provider?.refund) {
     if (!order.provider_payment_id) throw new ApiError(409, 'missing_provider_payment')
     assertProviderRefundAllowed(order)
-    const result = await provider.refund({
-      orderId: order.id,
-      packageId: order.package_id,
+    const result = await requestProviderRefund(c.env.DB, order, provider, {
       providerPaymentId: order.provider_payment_id,
       amountCents,
       fullAmount,

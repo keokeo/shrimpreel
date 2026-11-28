@@ -429,10 +429,19 @@ export interface ScheduledMaintenanceOptions {
 export async function runScheduledMaintenance(env: Env, options: ScheduledMaintenanceOptions = {}) {
   const { jobSweep = true, fullSweep = true, mediaSweep = true } = options
   if (jobSweep) {
-    await sweepStuckJobs(env)
-    // 手机传图的中转对象（handoff/）：每次都清（只 List 一个小前缀，开销很低），物理留存不超过 HANDOFF_MAX_AGE_MS + 5 分钟
-    const handoff = await sweepHandoff(env)
-    if (handoff) console.log('handoff sweep', handoff)
+    // 卡住任务补投与扫码照片清扫各自独立异常隔离：任一项失败只记错，不短路另一项或后续清扫
+    try {
+      await sweepStuckJobs(env)
+    } catch (error) {
+      console.error('stuck job sweep failed', error)
+    }
+    try {
+      // 手机传图的中转对象（handoff/）：每次都清（只 List 一个小前缀，开销很低），物理留存不超过 HANDOFF_MAX_AGE_MS + 5 分钟
+      const handoff = await sweepHandoff(env)
+      if (handoff) console.log('handoff sweep', handoff)
+    } catch (error) {
+      console.error('handoff sweep failed', error)
+    }
   }
   if (fullSweep) {
     const db = env.DB

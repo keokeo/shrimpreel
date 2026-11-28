@@ -186,8 +186,13 @@ export async function evaluateSignupBonus(
     return { grantBonus: false, reason: 'disposable_email', ipHash, emailHash }
   }
 
-  const aliasHit = await env.DB.prepare('SELECT 1 AS hit FROM users WHERE bonus_email_hash = ? LIMIT 1')
-    .bind(emailHash)
+  const aliasHit = await env.DB.prepare(
+    `SELECT 1 AS hit FROM users WHERE bonus_email_hash = ?
+     UNION ALL
+     SELECT 1 AS hit FROM deleted_accounts WHERE bonus_email_hash = ?
+     LIMIT 1`,
+  )
+    .bind(emailHash, emailHash)
     .first<{ hit: number }>()
   if (aliasHit || (await legacyBonusAliasExists(env.DB, email))) {
     return { grantBonus: false, reason: 'alias_claimed', ipHash, emailHash }

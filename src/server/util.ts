@@ -1,4 +1,5 @@
 import { site } from '#/config/site'
+import { canonicalSiteOrigin, normalizedUrlOrigin } from './config-health'
 
 export class ApiError extends Error {
   constructor(
@@ -79,15 +80,18 @@ export function isProduction(env: { APP_ENV?: string }) {
 }
 
 // 只有正式 HTTPS 主域可收录。不能只看 APP_ENV：同一份生产代码也可能经 workers.dev、预览地址或 www 别名访问
-export function isIndexable(env: { APP_ENV?: string; SITE_URL?: string }, requestUrl: string | URL) {
+// 与 config-health.ts 共用 canonicalSiteOrigin / normalizedUrlOrigin（转小写、去末尾点号），口径保持 100% 一致
+export function isIndexable(
+  env: { APP_ENV?: string; SITE_URL?: string },
+  requestUrl: string | URL,
+  siteDomain: string = site.domain,
+) {
   if (env.APP_ENV !== 'production') return false
-  try {
-    const configured = new URL(env.SITE_URL ?? '')
-    const requested = new URL(requestUrl)
-    return configured.origin === `https://${site.domain}` && requested.origin === configured.origin
-  } catch {
-    return false
-  }
+  const expected = canonicalSiteOrigin(siteDomain)
+  if (!expected) return false
+  const configured = normalizedUrlOrigin(env.SITE_URL ?? '')
+  const requested = normalizedUrlOrigin(requestUrl)
+  return configured === expected && requested === configured
 }
 
 export function parseJsonRecord(value: string | undefined): Record<string, string> {

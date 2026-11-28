@@ -14,7 +14,15 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { CONSENT_PLACEHOLDER, NONCE_PLACEHOLDER, PRERENDER_HEADER, PRERENDER_PATHS, prerenderAssetPath, toTemplate } from '../src/server/prerender.ts'
+import {
+  PRERENDER_HEADER,
+  PRERENDER_PATHS,
+  hasConsentPlaceholder,
+  hasHtmlConsentDefault,
+  hasUnfilledPlaceholders,
+  prerenderAssetPath,
+  toTemplate,
+} from '../src/server/prerender.ts'
 import { startLocalWorker } from './local-worker.mjs'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -66,10 +74,24 @@ export async function prerender(outDir, { log = console.log } = {}) {
   return written
 }
 
+// 与 prerender.ts 相同的精确属性位匹配：只有 <html> 上存在 data-consent-default 占位符才算启用，正文里出现同名字面量不算
+export function templateHasConsent(template) {
+  return hasConsentPlaceholder(template)
+}
+
+// 校验单页预渲染输出：nonce 与同意占位符都在属性位上正确填入，且没有残留属性位占位符
+export function verifyPrerenderedHtml(html, { path, template, nonce, expectedConsent }) {
+  if (!nonce || !html.includes(`nonce="${nonce}"`) || hasUnfilledPlaceholders(html)) {
+    throw new Error(`verify ${path}: nonce 或同意占位符未正确填入`)
+  }
+  if (templateHasConsent(template) && !hasHtmlConsentDefault(html, expectedConsent)) {
+    throw new Error(`verify ${path}: 同意默认值未注入 ${expectedConsent}`)
+  }
+}
+
 // 重新启动一次，确认每页都由预渲染模板返回（带 X-Prerendered），模板占位符已填好，且内部模板路径对外 404
 export async function verifyPrerender(outDir, { log = console.log } = {}) {
-  // 站点配了 GA4 / Clarity 时 <html> 带 data-consent-default（模板里是占位符），要核对按地区填入；没配时没有这个属性
-  const hasConsent = (path) => readFileSync(join(outDir, 'client', prerenderAssetPath(path)), 'utf8').includes(CONSENT_PLACEHOLDER)
+  const templateOf = (path) => readFileSync(join(outDir, 'client', prerenderAssetPath(path)), 'utf8')
   const worker = await startLocalWorker({ outDir, port: await freePort() })
   try {
     for (const path of PRERENDER_PATHS) {
@@ -77,18 +99,11 @@ export async function verifyPrerender(outDir, { log = console.log } = {}) {
       const html = await res.text()
       const nonce = (res.headers.get('content-security-policy') ?? res.headers.get('content-security-policy-report-only'))?.match(/'nonce-([^']+)'/)?.[1]
       if (res.status !== 200 || res.headers.get(PRERENDER_HEADER) !== '1') throw new Error(`verify ${path}: 未走预渲染（HTTP ${res.status}）`)
-      // 只看属性位上有没有残留占位符：正文里出现同名字面文本是合法内容
-      const leftover = html.includes(`nonce="${NONCE_PLACEHOLDER}"`) || html.includes(`content="${NONCE_PLACEHOLDER}"`) || html.includes(`data-consent-default="${CONSENT_PLACEHOLDER}"`)
-      if (!nonce || !html.includes(`nonce="${nonce}"`) || leftover) {
-        throw new Error(`verify ${path}: nonce 或同意占位符未正确填入`)
-      }
-      if (hasConsent(path) && !html.includes('data-consent-default="denied"')) {
-        throw new Error(`verify ${path}: DE 访客同意默认值未注入 denied`)
-      }
+      verifyPrerenderedHtml(html, { path, template: templateOf(path), nonce, expectedConsent: 'denied' })
     }
     const usRes = await fetch(`${worker.base}/pricing`, { redirect: 'manual', headers: { 'cf-ipcountry': 'US' } })
     const usHtml = await usRes.text()
-    if (usRes.status !== 200 || (hasConsent('/pricing') && !usHtml.includes('data-consent-default="granted"'))) {
+    if (usRes.status !== 200 || (templateHasConsent(templateOf('/pricing')) && !hasHtmlConsentDefault(usHtml, 'granted'))) {
       throw new Error('verify /pricing (US): US 访客同意默认值未注入 granted')
     }
     for (const livePath of ['/contact']) {

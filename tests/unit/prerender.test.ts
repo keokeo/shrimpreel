@@ -17,7 +17,7 @@ import {
   toTemplate,
 } from '#/server/prerender'
 import { reportPvuvCrawlerHit } from '#/server/pvuv'
-import { assertDistinctAssetPaths } from '../../scripts/build-release.mjs'
+import { assertDistinctAssetPaths, templateHasConsent, verifyPrerenderedHtml } from '../../scripts/build-release.mjs'
 import { PUBLIC_PATHS } from '#/server/seo'
 
 // 用假的 TanStack SSR 入口隔离验证：预渲染命中与回退到实时 SSR 两条路径
@@ -116,6 +116,33 @@ describe('营销页预渲染：模板与路径', () => {
     // 能逃逸出属性的值一律拒绝
     expect(() => fillTemplate(template, 'x" onload="alert(1)', 'granted')).toThrow('nonce 格式不合法')
     expect(() => fillTemplate(template, 'abc', 'granted"><script>' as never)).toThrow('同意默认值不合法')
+  })
+
+  it('build-release 校验使用精确属性位匹配：未启用同意属性但正文出现同意占位符字面量时不会误判', () => {
+    const noConsentSsr = SSR.replace(' data-consent-default="granted"', '').replace(
+      '<p>data-consent-default="granted" in copy</p>',
+      `<p>placeholder literal ${CONSENT_PLACEHOLDER} and data-consent-default="${CONSENT_PLACEHOLDER}"</p>`,
+    )
+    const noConsentTemplate = toTemplate(noConsentSsr)
+    expect(templateHasConsent(noConsentTemplate)).toBe(false)
+    const filledNoConsent = fillTemplate(noConsentTemplate, 'freshNonce1', 'denied')
+    expect(() =>
+      verifyPrerenderedHtml(filledNoConsent, { path: '/', template: noConsentTemplate, nonce: 'freshNonce1', expectedConsent: 'denied' }),
+    ).not.toThrow()
+
+    // 启用了 <html> 同意属性时：只在 <html> 上校验，正文恰好含 data-consent-default="denied" 也骗不过去
+    const withConsentTemplate = toTemplate(SSR)
+    expect(templateHasConsent(withConsentTemplate)).toBe(true)
+    const filledWithConsent = fillTemplate(withConsentTemplate, 'freshNonce2', 'denied')
+    expect(() =>
+      verifyPrerenderedHtml(filledWithConsent, { path: '/', template: withConsentTemplate, nonce: 'freshNonce2', expectedConsent: 'denied' }),
+    ).not.toThrow()
+    const bodyOnlyFake = filledWithConsent
+      .replace(' data-consent-default="denied"', '')
+      .replace('</body>', '<p>data-consent-default="denied"</p></body>')
+    expect(() =>
+      verifyPrerenderedHtml(bodyOnlyFake, { path: '/', template: withConsentTemplate, nonce: 'freshNonce2', expectedConsent: 'denied' }),
+    ).toThrow('同意默认值未注入 denied')
   })
 
   it('nonce 出现在属性以外（例如序列化进脚本数据）时构建失败，而不是生成填不全的模板', () => {

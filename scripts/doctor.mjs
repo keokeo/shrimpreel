@@ -14,7 +14,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { STYLES, sellingPlans, site } from '../src/config/site.ts'
-import { checkConfig } from '../src/server/config-health.ts'
+import { checkConfig, normalizeHostname } from '../src/server/config-health.ts'
 
 export function readWranglerConfig(file) {
   const { config, error } = ts.parseConfigFileTextToJson(file, readFileSync(file, 'utf8'))
@@ -37,7 +37,7 @@ export function configBindings(config) {
 
 const routeHost = (route) => {
   const pattern = typeof route === 'string' ? route : route.pattern
-  return pattern.replace(/^https?:\/\//, '').split('/')[0].replace(/^\*\.?/, '').toLowerCase()
+  return normalizeHostname(pattern.replace(/^https?:\/\//i, '').split('/')[0].replace(/^\*\.?/, ''))
 }
 
 // `wrangler d1 migrations list` 的输出：没有待应用时打印 “No migrations to apply”，否则用表格列出文件名
@@ -119,7 +119,7 @@ export function runDoctor(
   const appEnv = vars.APP_ENV
   let siteHost = null
   try {
-    siteHost = new URL(vars.SITE_URL).hostname.toLowerCase()
+    siteHost = normalizeHostname(new URL(vars.SITE_URL).hostname) || null
   } catch {}
   const routes = config.routes ?? (config.route ? [config.route] : [])
   if (siteHost && routes.length) {

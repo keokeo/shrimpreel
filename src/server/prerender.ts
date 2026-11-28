@@ -79,6 +79,25 @@ export function fillTemplate(template: string, nonce: string, consentDefault: Co
     .replace(HTML_CONSENT_PLACEHOLDER, `$1${consentDefault}$2`)
 }
 
+// 模板是否启用了 <html> 上的同意默认值占位符（精确属性位匹配，正文里的字面量占位符不算）
+export function hasConsentPlaceholder(template: string) {
+  return HTML_CONSENT_PLACEHOLDER.test(template)
+}
+
+// 渲染后的 HTML 的 <html> 开始标签上是否带有指定的同意默认值
+export function hasHtmlConsentDefault(html: string, value: Consent) {
+  return new RegExp(`^<!DOCTYPE html>\\s*<html\\b[^>]*?\\sdata-consent-default="${value}"`, 'i').test(html)
+}
+
+// 渲染后的 HTML 在属性位上是否还残留未填充的模板占位符（正文里的字面量占位符是合法内容）
+export function hasUnfilledPlaceholders(html: string) {
+  return (
+    html.includes(NONCE_ATTR(NONCE_PLACEHOLDER)) ||
+    html.includes(NONCE_META_ATTR(NONCE_PLACEHOLDER)) ||
+    HTML_CONSENT_PLACEHOLDER.test(html)
+  )
+}
+
 // 模板是否可用：至少有 csp-nonce meta 的占位符（构建时写入）
 export function isTemplate(template: string) {
   return template.includes(NONCE_META_ATTR(NONCE_PLACEHOLDER))

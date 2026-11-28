@@ -5,7 +5,7 @@ import { zh } from '#/content/zh'
 import { cfBeaconBootstrapScript } from '#/lib/consent'
 import { pricingJsonLd } from '#/lib/seo'
 import { applyIndexingHeaders, canonicalSiteRedirect } from '#/server/seo'
-import { checkPageJsonLd } from '../../scripts/seo-check.mjs'
+import { checkPageJsonLd, visibleText } from '../../scripts/seo-check.mjs'
 
 const ORIGIN = `https://${site.domain}`
 const CONTENT = { en: en(site), zh: zh(site) } as const
@@ -118,6 +118,29 @@ describe('seo-check：FAQPage 与 SSR 可见正文一致', () => {
     const checks = findings(page([faq(extra), faq(items)], visible), { path: '/', kind: 'page', origin: ORIGIN }).map((f) => f.check)
     expect(checks).toEqual(expect.arrayContaining(['页面输出了多个 FAQPage JSON-LD', 'FAQPage 问题在 SSR 可见正文里找不到', 'FAQPage 答案在 SSR 可见正文里找不到']))
   })
+
+  it('FAQ 放在隐藏节点（hidden、aria-hidden="true"、display:none、visibility:hidden、sr-only、hidden 类、template）里时报错', () => {
+    const one = items.slice(0, 1)
+    const [{ q, a }] = one
+    const hiddenWrappers = [
+      `<section hidden><div><details><summary>${q}</summary><p>${a}</p></details></div></section>`,
+      `<div hidden="hidden"><p>${q}</p><p>${a}</p></div>`,
+      `<div aria-hidden="true"><span>${q}</span><p>${a}</p></div>`,
+      `<div style="color: red; display: none !important"><p>${q}</p><p>${a}</p></div>`,
+      `<div style="visibility: hidden"><p>${q}</p><p>${a}</p></div>`,
+      `<div class="hidden"><p>${q}</p><p>${a}</p></div>`,
+      `<div class="sr-only"><p>${q}</p><p>${a}</p></div>`,
+      `<template><p>${q}</p><p>${a}</p></template>`,
+    ]
+    for (const body of hiddenWrappers) {
+      const checks = findings(page([faq(one)], body), { path: '/', kind: 'page', origin: ORIGIN }).map((f) => f.check)
+      expect(checks, body).toEqual(expect.arrayContaining(['FAQPage 问题在 SSR 可见正文里找不到', 'FAQPage 答案在 SSR 可见正文里找不到']))
+    }
+    // 隐藏块之后的正常可见文本不受影响；aria-hidden="false" 和响应式 hidden md:block 仍视为可见
+    const mixed = `<div hidden><p>Secret</p></div><div aria-hidden="false" class="hidden md:block"><details><summary>${q}</summary><p>${a}</p></details></div>`
+    expect(visibleText(mixed)).not.toContain('Secret')
+    expect(findings(page([faq(one)], mixed), { path: '/', kind: 'page', origin: ORIGIN })).toEqual([])
+  })
 })
 
 describe('收录保护与正式域名规范化', () => {
@@ -151,6 +174,11 @@ describe('收录保护与正式域名规范化', () => {
     expect(canonicalSiteRedirect(prod, new URL('https://x.example.workers.dev/pricing'))).toBeNull()
     expect(canonicalSiteRedirect({ APP_ENV: 'staging', SITE_URL: ORIGIN } as Env, new URL(`https://www.${site.domain}/`))).toBeNull()
     expect(canonicalSiteRedirect({ APP_ENV: 'production', SITE_URL: 'http://localhost:3000' } as Env, new URL(`https://www.${site.domain}/`))).toBeNull()
+    // 大小写混合和带末尾点号的 site.domain（如 Example.COM）仍能正常规范化且不会产生重定向循环
+    const mixedProd = { APP_ENV: 'production', SITE_URL: 'https://Example.COM/' } as Env
+    expect(canonicalSiteRedirect(mixedProd, new URL('https://WWW.Example.COM/pricing/'), 'Example.COM')?.toString()).toBe('https://example.com/pricing')
+    expect(canonicalSiteRedirect(mixedProd, new URL('https://Example.COM/pricing'), 'Example.COM')).toBeNull()
+    expect(canonicalSiteRedirect(mixedProd, new URL('https://example.com./pricing'), 'Example.COM.')?.toString()).toBe('https://example.com/pricing')
   })
 })
 

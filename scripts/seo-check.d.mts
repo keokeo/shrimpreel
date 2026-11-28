@@ -29,6 +29,8 @@ export interface SeoCheckResult {
   warnings: number
 }
 
+export function visibleText(html: string): string
+
 export function checkPageJsonLd(
   html: string,
   options: { path: string; kind?: SeoPage['kind']; origin?: string; title?: string; description?: string },

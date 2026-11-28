@@ -11,6 +11,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { ARTICLES, DEFAULT_LOCALE, LOCALE_META, LOCALES, site } from '../src/config/site.ts'
+import { canonicalSiteOrigin, normalizeHostname } from '../src/server/config-health.ts'
 
 const REQUIRED_JSONLD = {
   home: ['Organization', 'WebSite', 'SoftwareApplication', 'FAQPage'],
@@ -56,15 +57,84 @@ function metaContent(html, key, value) {
   return null
 }
 
-function visibleText(html) {
-  return decode(
-    html
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' '),
-  )
-    .replace(/\s+/g, ' ')
-    .trim()
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
+const NON_VISIBLE_TAGS = new Set(['head', 'script', 'style', 'template', 'noscript'])
+const RESPONSIVE_SHOW_CLASS = /^(?:sm|md|lg|xl|2xl):(?:block|inline|inline-block|flex|inline-flex|grid|inline-grid|table|contents|list-item)$/
+const RESPONSIVE_VISIBLE_CLASS = /^(?:sm|md|lg|xl|2xl):visible$/
+
+function attrValue(attrs, name) {
+  const match = attrs.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i'))
+  return match ? decode(match[1] ?? match[2] ?? match[3] ?? '') : null
+}
+
+function isHiddenElement(tag, attrs) {
+  if (NON_VISIBLE_TAGS.has(tag)) return true
+  if (!attrs) return false
+  // HTML hidden 属性（布尔或带值，如 hidden / hidden="" / hidden="hidden"）
+  if (/(?:^|\s)hidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?(?=\s|$)/i.test(attrs)) return true
+  // aria-hidden="true"（含裸写 aria-hidden，不误伤 aria-hidden="false"）
+  const ariaHidden = attrValue(attrs, 'aria-hidden')
+  if (ariaHidden !== null) {
+    if (ariaHidden.trim().toLowerCase() === 'true') return true
+  } else if (/(?:^|\s)aria-hidden(?=\s|$)/i.test(attrs)) {
+    return true
+  }
+  // 内联样式：display: none 或 visibility: hidden / collapse
+  const style = attrValue(attrs, 'style')
+  if (style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style)) return true
+  // 无条件隐藏的 CSS 类（sr-only、d-none，或没有响应式显示类覆盖的 hidden / invisible）
+  const className = attrValue(attrs, 'class')
+  if (className) {
+    const tokens = className.trim().split(/\s+/).filter(Boolean)
+    if (tokens.includes('sr-only') || tokens.includes('d-none')) return true
+    if (tokens.includes('hidden') && !tokens.some((token) => RESPONSIVE_SHOW_CLASS.test(token))) return true
+    if (tokens.includes('invisible') && !tokens.some((token) => RESPONSIVE_VISIBLE_CLASS.test(token))) return true
+  }
+  return false
+}
+
+// 提取 SSR 可见正文：剥离注释、脚本、样式、head/template/noscript，并用栈排除所有隐藏节点及其子树
+export function visibleText(html) {
+  const cleaned = String(html ?? '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, ' ')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, ' ')
+  const tagPattern = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)(?:(\s(?:"[^"]*"|'[^']*'|[^>"'])*)|(\/))?>/g
+  const stack = []
+  let hiddenDepth = 0
+  let cursor = 0
+  const parts = []
+  for (const match of cleaned.matchAll(tagPattern)) {
+    const index = match.index ?? 0
+    if (hiddenDepth === 0 && index > cursor) parts.push(cleaned.slice(cursor, index))
+    cursor = index + match[0].length
+    const closing = match[1] === '/'
+    const tag = match[2].toLowerCase()
+    const rawAttrs = match[3] ?? ''
+    const selfClosing = match[4] === '/' || /\/\s*$/.test(rawAttrs) || VOID_TAGS.has(tag)
+    const attrs = selfClosing ? rawAttrs.replace(/\/\s*$/, '') : rawAttrs
+    if (closing) {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].tag === tag) {
+          for (let j = stack.length - 1; j >= i; j -= 1) {
+            if (stack[j].hidden) hiddenDepth -= 1
+          }
+          stack.length = i
+          break
+        }
+      }
+      continue
+    }
+    if (!selfClosing) {
+      const hidden = isHiddenElement(tag, attrs)
+      stack.push({ tag, hidden })
+      if (hidden) hiddenDepth += 1
+    }
+  }
+  if (hiddenDepth === 0 && cursor < cleaned.length) parts.push(cleaned.slice(cursor))
+  return decode(parts.join(' ')).replace(/\s+/g, ' ').trim()
 }
 
 function innerText(fragment) {
@@ -126,12 +196,13 @@ function checkJsonLdNode(node, ctx, report) {
     if (['url', '@id', 'item', 'mainEntityOfPage'].includes(key) && typeof value === 'string' && /^https?:\/\//i.test(value)) {
       const host = (() => {
         try {
-          return new URL(value).hostname
+          return normalizeHostname(new URL(value).hostname)
         } catch {
           return ''
         }
       })()
-      if (/(^|\.)localhost$|^127\.|\.workers\.dev$/i.test(host) || ((host === site.domain || host === `www.${site.domain}`) && !value.startsWith(`${ctx.origin}/`) && value !== ctx.origin)) {
+      const siteHost = normalizeHostname(site.domain)
+      if (/(^|\.)localhost$|^127\.|\.workers\.dev$/i.test(host) || ((host === siteHost || host === `www.${siteHost}`) && !value.startsWith(`${ctx.origin}/`) && value !== ctx.origin)) {
         report('error', 'JSON-LD 的站内地址不在正式 origin 下', `${rawKey}: ${value}`)
       }
     }
@@ -201,7 +272,7 @@ function validateFaqJsonLd(blocks, ctx, report) {
 }
 
 // 页面上全部 JSON-LD：解析、逐节点规则、定价页结构、FAQ 一致性；返回出现过的顶层类型
-export function checkPageJsonLd(html, { path, kind = pageKind(path), origin = `https://${site.domain}`, title = '', description = '' }, report) {
+export function checkPageJsonLd(html, { path, kind = pageKind(path), origin = canonicalSiteOrigin(site.domain), title = '', description = '' }, report) {
   const locale = localeOfPath(path)
   const ctx = {
     path,
@@ -253,7 +324,8 @@ export async function runSeoCheck({ base = 'http://127.0.0.1:3000', production =
 
   // 1. 配置
   const cfg = add('config')
-  if (!site.domain || site.domain === 'example.com' || site.domain.includes('localhost')) {
+  const siteHost = normalizeHostname(site.domain)
+  if (!siteHost || siteHost === 'example.com' || siteHost.includes('localhost')) {
     cfg(production ? 'error' : 'warn', 'site.domain 仍是占位域名', `当前为 "${site.domain}"，canonical/sitemap/hreflang 都会指向它`)
   }
   const today = new Date().toISOString().slice(0, 10)
@@ -281,7 +353,7 @@ export async function runSeoCheck({ base = 'http://127.0.0.1:3000', production =
   // 2. sitemap → 页面列表
   const sm = add('/sitemap.xml')
   const sitemap = await fetchText(`${base}/sitemap.xml`)
-  const origin = `https://${site.domain}`
+  const origin = canonicalSiteOrigin(site.domain)
   let paths = []
   if (sitemap.response.status !== 200) {
     sm('error', 'sitemap.xml 不可访问', `HTTP ${sitemap.response.status}`)
@@ -444,8 +516,8 @@ export async function runSeoCheck({ base = 'http://127.0.0.1:3000', production =
     if (!home.headers.get('strict-transport-security')) sitewide('warn', '正式站缺少 Strict-Transport-Security')
     if (home.headers.get('x-robots-tag')?.includes('noindex')) sitewide('error', '正式站首页带 X-Robots-Tag: noindex', '检查 APP_ENV=production 且 SITE_URL=https://<site.domain>')
     // www 与 http 应一步 301 到 https://<site.domain>，且跳转响应不能带 noindex（否则搜索引擎可能把跳转源和目标一起降权）
-    if (new URL(base).hostname === site.domain) {
-      for (const from of [`https://www.${site.domain}${sample}`, `http://${site.domain}${sample}`]) {
+    if (normalizeHostname(new URL(base).hostname) === siteHost) {
+      for (const from of [`https://www.${siteHost}${sample}`, `http://${siteHost}${sample}`]) {
         try {
           const res = await fetch(from, { redirect: 'manual' })
           const target = res.headers.get('location') ?? ''

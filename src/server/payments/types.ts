@@ -59,6 +59,18 @@ export type PaymentEvent =
       refundAmountCents: number | null // null = 全额
       originalAmountCents: number | null // 退款事件里带的原始实收金额（与 refundAmountCents 同币种）
     }
+  | {
+      // 退款工单/退款异步失败或被拒：终结进行中的退款尝试，允许之后使用新的幂等键发起同金额新尝试
+      kind: 'refund_failed'
+      eventId: string
+      eventType: string
+      orderId: string | null
+      providerPaymentId: string | null
+      refundId: string | null
+      ticketId: string | null
+      status: 'failed' | 'rejected'
+      reason: string | null
+    }
   | { kind: 'failed'; eventId: string; eventType: string; orderId: string | null }
   | {
       // 持卡人拒付：opened 回收积分；won / closed（资金留在商户，如询单关闭、撤销）补回；lost 订单记为全额退款
@@ -91,6 +103,8 @@ export interface RefundRequest {
   fullAmount: boolean // 是否退满剩余全部金额
   currency: string
   reason: string
+  // 本次退款尝试的标识（refund_attempts.id 或尝试序号）：进行中退款的网络重试保持不变，前一次异步失败后再试必须更换
+  attemptKey?: string | number
 }
 
 export interface RefundRequestResult {
