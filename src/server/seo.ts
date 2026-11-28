@@ -20,6 +20,41 @@ const ARTICLE_PATHS = ARTICLES.map((article) => `/${article.slug}`)
 // 可被索引的公开页面（账户、结账、后台页都带 noindex，不进 sitemap）
 export const PUBLIC_PATHS = ['/', '/pricing', '/guides', '/contact', '/report', ...(site.aiMetadata.enabled ? ['/verify'] : []), '/privacy-policy', '/terms-of-service', '/refund-policy', ...ARTICLE_PATHS]
 
+const PUBLIC_PAGE_PATHS = new Set(PUBLIC_PATHS.flatMap((path) => LOCALES.map((locale) => localePath(locale, path))))
+const PRIVATE_PAGE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:account|dashboard|admin|checkout|sign-in|phone-upload|v)(?:\/|$)/i
+const PRIVATE_RESOURCE = /^\/(?:api|media|i)(?:\/|$)/
+
+// 响应级收录保护（src/server.ts 的 withSecurityHeaders 统一调用）：只有正式 HTTPS 主域上、已列入 sitemap 的公开页可以收录；
+// 其余（staging、workers.dev、本地、私有路由、4xx/5xx、不在 sitemap 里的 HTML）一律加 X-Robots-Tag: noindex。
+// 公开页的 301（www→根域、去尾斜杠）不是 HTML，也不在私有路由里，所以不会误带 noindex
+export function applyIndexingHeaders(headers: Headers, env: Env, url: URL, status: number) {
+  const path = url.pathname.replace(/\/+$/, '') || '/'
+  const html = headers.get('Content-Type')?.startsWith('text/html')
+  if (!isIndexable(env, url) || status >= 400 || PRIVATE_PAGE.test(path) || PRIVATE_RESOURCE.test(path) || (html && !PUBLIC_PAGE_PATHS.has(path))) {
+    if (!headers.get('X-Robots-Tag')?.includes('noindex')) headers.set('X-Robots-Tag', 'noindex')
+  }
+}
+
+// 正式域名的规范化跳转：www 别名、http 一步 301 到 https://<site.domain>，同时去掉页面尾斜杠（SEO 文件和 /api、/media、/i 保留原样）。
+// 只在 APP_ENV=production 且 SITE_URL 是 https://<site.domain> 时生效；staging 和 workers.dev 保留独立地址（由 applyIndexingHeaders 禁止收录）
+export function canonicalSiteRedirect(env: Env, url: URL) {
+  if (env.APP_ENV !== 'production' || ![site.domain, `www.${site.domain}`].includes(url.hostname)) return null
+  const target = new URL(url)
+  target.protocol = 'https:'
+  target.host = site.domain
+  const keepSlash = isSeoPath(target.pathname) || target.pathname.startsWith('/api/') || target.pathname.startsWith('/media/') || target.pathname.startsWith('/i/')
+  if (!keepSlash && target.pathname.length > 1 && target.pathname.endsWith('/')) {
+    target.pathname = target.pathname.replace(/\/+$/, '') || '/'
+  }
+  return isIndexable(env, target) && (target.origin !== url.origin || target.pathname !== url.pathname) ? target : null
+}
+
+// 单独调用 SEO 子路由（单元测试、Hono 直连）时也套上同样的收录保护，不依赖完整 Worker 的响应包装
+seoRoutes.use('*', async (c, next) => {
+  await next()
+  applyIndexingHeaders(c.res.headers, c.env, new URL(c.req.url), c.res.status)
+})
+
 // lastmod 按页面取：文章用各自的 updatedAt，/guides 随最新文章变化，其余页面用 site.seo.updatedAt
 function lastModified(path: string) {
   const article = ARTICLES.find((a) => `/${a.slug}` === path)
@@ -54,9 +89,9 @@ if (INDEXNOW_PATH) {
   seoRoutes.get(INDEXNOW_PATH, (c) => c.text(site.seo.indexNowKey, 200, { 'Cache-Control': 'public, max-age=86400' }))
 }
 
-// 只有正式站（APP_ENV=production）允许抓取；staging 和本地整体禁止，避免与正式站重复收录
+// 只有正式 HTTPS 主域允许抓取；staging、本地、workers.dev 和 www 别名整体禁止，避免与正式站重复收录
 seoRoutes.get('/robots.txt', (c) => {
-  const body = isIndexable(c.env)
+  const body = isIndexable(c.env, c.req.url)
     ? [
         'User-agent: *',
         'Allow: /',

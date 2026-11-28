@@ -248,6 +248,16 @@ export function zh(s: S): Content {
         yearly: { name: '年付', tagline: '常用更划算' },
       } as Record<string, { name: string; tagline: string }>,
       renewalNote: '订阅按显示的价格自动续费，直到你取消。当月未用完的订阅积分不会累积到下月。',
+      schema: {
+        serviceName: `${k} AI 视频生成`,
+        serviceType: 'AI 视频生成',
+        serviceDescription: `${b} 一次性积分包：1 积分 = 1 秒视频，积分永不过期，生成失败自动退还积分。${
+          s.signupBonusCredits > 0 ? `新账户可能获赠 ${s.signupBonusCredits} 积分。` : ''
+        }`,
+        catalogName: `${b} 积分包`,
+        offerName: (name: string, credits: number) => `${name} – ${credits} 积分`,
+        offerDescription: (credits: number, makes: string) => `${credits} 积分${makes ? `（${makes}）` : ''}。一次性购买，积分永不过期。`,
+      },
     },
     faq: {
       title: '常见问题',

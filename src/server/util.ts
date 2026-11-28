@@ -1,3 +1,5 @@
+import { site } from '#/config/site'
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -76,8 +78,16 @@ export function isProduction(env: { APP_ENV?: string }) {
   return env.APP_ENV === 'production' || env.APP_ENV === 'staging'
 }
 
-export function isIndexable(env: { APP_ENV?: string }) {
-  return env.APP_ENV === 'production'
+// 只有正式 HTTPS 主域可收录。不能只看 APP_ENV：同一份生产代码也可能经 workers.dev、预览地址或 www 别名访问
+export function isIndexable(env: { APP_ENV?: string; SITE_URL?: string }, requestUrl: string | URL) {
+  if (env.APP_ENV !== 'production') return false
+  try {
+    const configured = new URL(env.SITE_URL ?? '')
+    const requested = new URL(requestUrl)
+    return configured.origin === `https://${site.domain}` && requested.origin === configured.origin
+  } catch {
+    return false
+  }
 }
 
 export function parseJsonRecord(value: string | undefined): Record<string, string> {

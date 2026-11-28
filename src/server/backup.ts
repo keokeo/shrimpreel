@@ -2,7 +2,8 @@ import { sendEmails } from './email'
 import { alertBucket, notifyAlertChat, type Alert } from './alerts'
 import { adminAlerts } from './notifications'
 
-// D1 每日备份：Cron（每 5 分钟）发现当天（UTC）还没有备份就导出一次，gzip 后存进 MEDIA 的 backups/d1/<日期>.sql.gz，
+// D1 每日备份（D1_BACKUP_MODE=r2，默认）：Cron 整点档（src/server/cron.ts）发现当天（UTC）还没有备份就导出一次，gzip 后存进 MEDIA 的 backups/d1/<日期>.sql.gz，
+// D1_BACKUP_MODE=time-travel 时 Cron 不跑这里（Workers 免费版建议：全库导出随数据量增长会超 CPU，改为依赖 D1 Time Travel），
 // 保留 BACKUP_RETENTION_DAYS 天。导出内容是建表语句加全部数据（sessions 只导结构），
 // 恢复到空库：`node scripts/restore-d1.mjs`（见 README“数据备份”）。D1 自带的 Time Travel 只能回到 30 天内，
 // 这份备份用于更久的留存、误删数据库或换账号迁移。

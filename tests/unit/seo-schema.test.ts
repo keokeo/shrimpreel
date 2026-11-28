@@ -1,0 +1,167 @@
+import { describe, expect, it } from 'vitest'
+import { LOCALE_META, localePath, site, type Locale } from '#/config/site'
+import { en } from '#/content/en'
+import { zh } from '#/content/zh'
+import { cfBeaconBootstrapScript } from '#/lib/consent'
+import { pricingJsonLd } from '#/lib/seo'
+import { applyIndexingHeaders, canonicalSiteRedirect } from '#/server/seo'
+import { checkPageJsonLd } from '../../scripts/seo-check.mjs'
+
+const ORIGIN = `https://${site.domain}`
+const CONTENT = { en: en(site), zh: zh(site) } as const
+
+function pricing(locale: Locale) {
+  const c = CONTENT[locale]
+  return pricingJsonLd(locale, { name: c.meta.pricingTitle, description: c.meta.pricingDescription }, c.pricing)
+}
+
+// 把 JSON-LD 与可见正文拼成一页最小 HTML，交给 seo-check 的检查函数
+function page(blocks: unknown[], body = '') {
+  const scripts = blocks.map((b) => `<script type="application/ld+json" nonce="n">${JSON.stringify(b)}</script>`).join('')
+  return `<!doctype html><html lang="en"><head>${scripts}</head><body>${body}</body></html>`
+}
+
+function findings(html: string, options: Parameters<typeof checkPageJsonLd>[1]) {
+  const out: Array<{ level: string; check: string; detail?: string }> = []
+  checkPageJsonLd(html, options, (level, check, detail) => out.push({ level, check, detail }))
+  return out
+}
+
+function walk(node: unknown, visit: (node: Record<string, unknown>) => void) {
+  if (Array.isArray(node)) return node.forEach((n) => walk(n, visit))
+  if (node && typeof node === 'object') {
+    visit(node as Record<string, unknown>)
+    Object.values(node).forEach((v) => walk(v, visit))
+  }
+}
+
+describe('定价页 JSON-LD：WebPage + Service + OfferCatalog', () => {
+  it.each(['en', 'zh'] as const)('%s：结构、价格与 site.packages 一致，只有 WebPage 带 inLanguage，省略 eligibleQuantity', (locale) => {
+    const data = pricing(locale)
+    const url = `${ORIGIN}${localePath(locale, '/pricing') === '/' ? '' : localePath(locale, '/pricing')}`
+    expect(data).toMatchObject({
+      '@type': 'WebPage',
+      '@id': `${url}#webpage`,
+      url,
+      inLanguage: LOCALE_META[locale].tag,
+      isPartOf: { '@id': `${ORIGIN}/#website` },
+      mainEntity: { '@type': 'Service', url, provider: { '@type': 'Organization', '@id': `${ORIGIN}/#organization` }, hasOfferCatalog: { '@type': 'OfferCatalog' } },
+    })
+    const offers = data.mainEntity.hasOfferCatalog.itemListElement
+    expect(offers.map((o) => [o.price, o.priceCurrency])).toEqual(site.packages.map((p) => [(p.priceCents / 100).toFixed(2), p.currency]))
+    for (const [index, offer] of offers.entries()) expect(offer.name).toContain(String(site.packages[index]!.credits))
+    walk(data, (node) => {
+      expect(node).not.toHaveProperty('eligibleQuantity')
+      expect(node).not.toHaveProperty('availability')
+      expect(node['@type']).not.toBe('Product')
+      if ('inLanguage' in node) expect(node['@type']).toBe('WebPage')
+    })
+  })
+
+  it('seo-check 认可模板生成的定价页 JSON-LD（无 error）', () => {
+    for (const locale of ['en', 'zh'] as const) {
+      const c = CONTENT[locale]
+      const path = localePath(locale, '/pricing')
+      const html = page([pricing(locale)])
+      const errors = findings(html, { path, kind: 'pricing', origin: ORIGIN, title: c.meta.pricingTitle, description: c.meta.pricingDescription }).filter((f) => f.level === 'error')
+      expect(errors, locale).toEqual([])
+    }
+  })
+
+  it('seo-check 拦截 eligibleQuantity、Product、Service/Offer 上的 inLanguage（含完全限定写法）和价格不符', () => {
+    const base = pricing('en')
+    const offers = base.mainEntity.hasOfferCatalog.itemListElement
+    const bad = {
+      ...base,
+      mainEntity: {
+        ...base.mainEntity,
+        inLanguage: 'en',
+        hasOfferCatalog: {
+          ...base.mainEntity.hasOfferCatalog,
+          itemListElement: [
+            { ...offers[0]!, eligibleQuantity: { '@type': 'QuantitativeValue', value: 10 }, price: '0.01' },
+            { ...offers[1]!, 'https://schema.org/availability': 'https://schema.org/InStock' },
+            ...offers.slice(2),
+          ],
+        },
+      },
+    }
+    const product = { '@context': 'https://schema.org', '@type': 'https://schema.org/Product', name: 'Credits' }
+    const checks = findings(page([bad, product]), { path: '/pricing', kind: 'pricing', origin: ORIGIN }).map((f) => f.check)
+    expect(checks).toEqual(
+      expect.arrayContaining([
+        '定价页 JSON-LD 不允许包含 eligibleQuantity',
+        '定价页 JSON-LD 不允许包含 availability',
+        'JSON-LD 节点不允许携带 inLanguage',
+        '定价页不应输出 Product 或 SoftwareApplication JSON-LD',
+        '定价页 Offer[0] price 与 site.packages 不符',
+      ]),
+    )
+  })
+})
+
+describe('seo-check：FAQPage 与 SSR 可见正文一致', () => {
+  const faq = (items: Array<{ q: string; a: string }>) => ({
+    '@context': 'https://schema.org',
+    '@type': 'FAQPage',
+    mainEntity: items.map((item) => ({ '@type': 'Question', name: item.q, acceptedAnswer: { '@type': 'Answer', text: item.a } })),
+  })
+  const items = CONTENT.en.faq.items.slice(0, 2)
+  const visible = items.map((i) => `<details><summary>${i.q}</summary><p>${i.a.replace(/'/g, '&#x27;')}</p></details>`).join('')
+
+  it('问答都在正文里时不报错（HTML 实体解码后比较）', () => {
+    expect(findings(page([faq(items)], visible), { path: '/', kind: 'page', origin: ORIGIN })).toEqual([])
+  })
+
+  it('JSON-LD 里的问题或答案在正文里找不到、或输出多个 FAQPage 时报 error', () => {
+    const extra = [...items, { q: 'Hidden question only in JSON-LD?', a: 'Hidden answer.' }]
+    const checks = findings(page([faq(extra), faq(items)], visible), { path: '/', kind: 'page', origin: ORIGIN }).map((f) => f.check)
+    expect(checks).toEqual(expect.arrayContaining(['页面输出了多个 FAQPage JSON-LD', 'FAQPage 问题在 SSR 可见正文里找不到', 'FAQPage 答案在 SSR 可见正文里找不到']))
+  })
+})
+
+describe('收录保护与正式域名规范化', () => {
+  const prod = { APP_ENV: 'production', SITE_URL: ORIGIN } as Env
+  const robots = (env: Env, href: string, status = 200, type = 'text/html; charset=utf-8') => {
+    const headers = new Headers({ 'Content-Type': type })
+    applyIndexingHeaders(headers, env, new URL(href), status)
+    return headers.get('X-Robots-Tag')
+  }
+
+  it('正式域上 sitemap 里的公开页可收录；私有路由、4xx、非 sitemap HTML、staging/workers.dev 一律 noindex', () => {
+    expect(robots(prod, `${ORIGIN}/pricing`)).toBeNull()
+    expect(robots(prod, `${ORIGIN}/zh/pricing`)).toBeNull()
+    expect(robots(prod, `${ORIGIN}/sitemap.xml`, 200, 'application/xml')).toBeNull()
+    expect(robots(prod, `${ORIGIN}/dashboard`)).toBe('noindex')
+    expect(robots(prod, `${ORIGIN}/zh/checkout/success`)).toBe('noindex')
+    expect(robots(prod, `${ORIGIN}/api/me`, 200, 'application/json')).toBe('noindex')
+    expect(robots(prod, `${ORIGIN}/no-such-page`, 404)).toBe('noindex')
+    expect(robots(prod, `${ORIGIN}/some-unlisted-page`)).toBe('noindex')
+    expect(robots({ APP_ENV: 'staging', SITE_URL: 'https://x.example.workers.dev' } as Env, 'https://x.example.workers.dev/pricing')).toBe('noindex')
+    expect(robots(prod, 'https://x.example.workers.dev/pricing')).toBe('noindex')
+    // 公开页的 301（非 HTML）不带 noindex
+    expect(robots(prod, `${ORIGIN}/pricing`, 301, '')).toBeNull()
+  })
+
+  it('www、http 一步 301 到 https 主域并去尾斜杠；主域无尾斜杠时不跳；非 production 或 SITE_URL 不是正式域时不跳', () => {
+    expect(canonicalSiteRedirect(prod, new URL(`https://www.${site.domain}/pricing/?a=1`))?.toString()).toBe(`${ORIGIN}/pricing?a=1`)
+    expect(canonicalSiteRedirect(prod, new URL(`http://${site.domain}/`))?.toString()).toBe(`${ORIGIN}/`)
+    expect(canonicalSiteRedirect(prod, new URL(`https://${site.domain}/api/me/`))).toBeNull()
+    expect(canonicalSiteRedirect(prod, new URL(`${ORIGIN}/pricing`))).toBeNull()
+    expect(canonicalSiteRedirect(prod, new URL('https://x.example.workers.dev/pricing'))).toBeNull()
+    expect(canonicalSiteRedirect({ APP_ENV: 'staging', SITE_URL: ORIGIN } as Env, new URL(`https://www.${site.domain}/`))).toBeNull()
+    expect(canonicalSiteRedirect({ APP_ENV: 'production', SITE_URL: 'http://localhost:3000' } as Env, new URL(`https://www.${site.domain}/`))).toBeNull()
+  })
+})
+
+describe('Cloudflare Web Analytics 加载片段', () => {
+  it('只在正式 HTTPS 域名（含 www、无端口）加载，沿用外层脚本的 nonce，token 经 JSON 转义', () => {
+    const script = cfBeaconBootstrapScript('tok"en', site.domain)
+    expect(script).toContain("location.protocol!=='https:'||location.port")
+    expect(script).toContain(JSON.stringify(site.domain))
+    expect(script).toContain('s.nonce=c.nonce')
+    expect(script).toContain('https://static.cloudflareinsights.com/beacon.min.js')
+    expect(script).not.toContain('tok"en"')
+    expect(() => new Function(script)).not.toThrow()
+  })
+})

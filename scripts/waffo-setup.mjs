@@ -9,10 +9,11 @@
 // 已在 WAFFO_PRODUCTS 里有 id 的积分包和订阅套餐会跳过，重复运行不会重复建商品。
 // 开了订阅时 WAFFO_STORE_ID 也要配成 --store 的值（账单页“管理付款”的客户门户要用）。
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { createHash, createPrivateKey, randomUUID, sign } from 'node:crypto'
+import { createHash } from 'node:crypto'
+import { WaffoPancake } from '@waffo/pancake-ts'
+import { minorToDisplay } from '../src/server/payments/amount.ts'
 import { sellingPlans, site } from '../src/config/site.ts'
 
-const BASE_URL = 'https://api.waffo.ai'
 // 与 normalizeWaffoEvent 处理的事件一致；开了订阅时加上订阅事件 https://docs.waffo.ai/api-reference/webhooks
 const SUBSCRIPTION_EVENTS = [
   'subscription.activated',
@@ -24,7 +25,7 @@ const SUBSCRIPTION_EVENTS = [
   'subscription.canceled',
   'subscription.past_due',
 ]
-const WEBHOOK_EVENTS = ['order.completed', 'refund.succeeded', 'refund.failed', ...(site.plans.length ? SUBSCRIPTION_EVENTS : [])]
+const WEBHOOK_EVENTS = ['order.completed', 'refund.succeeded', 'refund.failed', ...(sellingPlans.length ? SUBSCRIPTION_EVENTS : [])]
 
 const args = parseArgs(process.argv.slice(2))
 const devVarsPath = new URL('../.dev.vars', import.meta.url)
@@ -41,7 +42,7 @@ const plan = site.packages.map((pkg) => ({
     storeId,
     name: `${site.brandName} · ${pkg.credits} credits`.slice(0, 64),
     description: `${pkg.credits} credits for ${site.brandName}. One-time purchase, credits never expire.`,
-    prices: { [pkg.currency]: { amount: (pkg.priceCents / 100).toFixed(2), taxIncluded: false, taxCategory: 'saas' } },
+    prices: { [pkg.currency]: { amount: minorToDisplay(pkg.priceCents, pkg.currency), taxIncluded: false, taxCategory: 'saas' } },
     metadata: { packageId: pkg.id, credits: String(pkg.credits), site: site.domain },
   },
 }))
@@ -56,7 +57,7 @@ for (const sub of sellingPlans) {
       name: `${site.brandName} · ${sub.interval === 'year' ? 'Yearly' : 'Monthly'} (${sub.credits} credits / month)`.slice(0, 64),
       description: `${sub.credits} credits every month for ${site.brandName}. Renews every ${sub.interval} until canceled; monthly credits expire at the end of each month.`,
       billingPeriod: sub.interval === 'year' ? 'yearly' : 'monthly',
-      prices: { [sub.currency]: { amount: (sub.priceCents / 100).toFixed(2), taxIncluded: false, taxCategory: 'saas' } },
+      prices: { [sub.currency]: { amount: minorToDisplay(sub.priceCents, sub.currency), taxIncluded: false, taxCategory: 'saas' } },
       metadata: { packageId: sub.id, credits: String(sub.credits), interval: sub.interval, site: site.domain },
     },
   })
@@ -74,13 +75,16 @@ if (!args.apply) {
 }
 
 const merchantId = vars.WAFFO_MERCHANT_ID?.trim()
-const privateKey = loadPrivateKey(vars.WAFFO_PRIVATE_KEY)
+const privateKey = vars.WAFFO_PRIVATE_KEY?.trim()
+if (!privateKey) fail('缺少 WAFFO_PRIVATE_KEY')
 if (!merchantId) fail('缺少 WAFFO_MERCHANT_ID')
+const client = new WaffoPancake({ merchantId, privateKey, fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(20_000) }) })
 
 const products = { ...existing }
 for (const item of plan) {
   if (item.skip) continue
-  const data = await signedPost(item.path ?? '/v1/actions/onetime-product/create-product', item.body)
+  const options = { idempotencyKey: createHash('sha256').update(JSON.stringify({ storeId, packageId: item.packageId, body: item.body })).digest('hex') }
+  const data = await (item.body.billingPeriod ? client.subscriptionProducts.create(item.body, options) : client.onetimeProducts.create(item.body, options))
   products[item.packageId] = data.product.id
   console.log(`created ${item.packageId} → ${data.product.id} (${data.product.status})`)
 }
@@ -88,10 +92,10 @@ const productsJson = JSON.stringify(products)
 console.log(`WAFFO_PRODUCTS=${productsJson}`)
 
 if (args.webhook && args['webhook-id']) {
-  const data = await signedPost('/v1/actions/store/update-webhook', { id: args['webhook-id'], url: args.webhook, events: WEBHOOK_EVENTS })
+  const data = await client.webhooks.update({ id: args['webhook-id'], url: args.webhook, events: WEBHOOK_EVENTS })
   console.log(`webhook updated: ${JSON.stringify(redact(data))}`)
 } else if (args.webhook) {
-  const data = await signedPost('/v1/actions/store/add-webhook', {
+  const data = await client.webhooks.add({
     storeId,
     channel: 'http',
     url: args.webhook,
@@ -105,42 +109,12 @@ if (args['write-dev-vars']) {
   if (!existsSync(devVarsPath)) fail('.dev.vars 不存在')
   let text = readFileSync(devVarsPath, 'utf8')
   text = setVar(text, 'WAFFO_PRODUCTS', `'${productsJson}'`)
-  if (sellingPlans.length) text = setVar(text, 'WAFFO_STORE_ID', `'${storeId}'`)
+  text = setVar(text, 'WAFFO_STORE_ID', `'${storeId}'`)
   writeFileSync(devVarsPath, text)
-  console.log(`已写入 .dev.vars 的 WAFFO_PRODUCTS${sellingPlans.length ? '、WAFFO_STORE_ID' : ''}`)
+  console.log('已写入 .dev.vars 的 WAFFO_PRODUCTS、WAFFO_STORE_ID')
 }
 
 // ---------- helpers ----------
-
-async function signedPost(path, body) {
-  const bodyText = JSON.stringify(body)
-  const timestamp = String(Math.floor(Date.now() / 1000))
-  const bodyHash = createHash('sha256').update(bodyText).digest('base64')
-  const signature = sign('sha256', Buffer.from(`POST\n${path}\n${timestamp}\n${bodyHash}`), privateKey).toString('base64')
-  const response = await fetch(`${BASE_URL}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Merchant-Id': merchantId,
-      'X-Timestamp': timestamp,
-      'X-Signature': signature,
-      'X-Idempotency-Key': randomUUID(),
-    },
-    body: bodyText,
-  })
-  const envelope = await response.json().catch(() => ({}))
-  if (!response.ok || envelope.errors?.length || !envelope.data) {
-    fail(`${path} → HTTP ${response.status} ${JSON.stringify(envelope.errors ?? envelope).slice(0, 500)}`)
-  }
-  return envelope.data
-}
-
-function loadPrivateKey(raw) {
-  if (!raw) fail('缺少 WAFFO_PRIVATE_KEY')
-  const normalized = raw.replace(/\\n/g, '\n').trim()
-  if (normalized.includes('-----BEGIN')) return createPrivateKey(normalized)
-  return createPrivateKey({ key: Buffer.from(normalized.replace(/\s+/g, ''), 'base64'), format: 'der', type: 'pkcs8' })
-}
 
 function readDevVars(path) {
   if (!existsSync(path)) return {}

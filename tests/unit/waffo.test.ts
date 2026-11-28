@@ -1,5 +1,5 @@
 import { createVerify, generateKeyPairSync, createHash } from 'node:crypto'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebhookVerificationError } from '#/server/payments/types'
 import { createWaffoProvider, normalizeWaffoEvent, verifyWaffoWebhook } from '#/server/payments/waffo'
 
@@ -8,22 +8,25 @@ const NOW = Date.UTC(2026, 9, 20, 8, 0, 0)
 async function signingPair() {
   const pair = (await crypto.subtle.generateKey(
     { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
-    false,
+    true,
     ['sign', 'verify'],
   )) as CryptoKeyPair
   const sign = async (timestamp: number | string, body: string) => {
     const bytes = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', pair.privateKey, new TextEncoder().encode(`${timestamp}.${body}`))
     return `t=${timestamp},v1=${Buffer.from(bytes).toString('base64')}`
   }
-  return { publicKey: pair.publicKey, sign }
+  const publicKey = `-----BEGIN PUBLIC KEY-----\n${Buffer.from(await crypto.subtle.exportKey('spki', pair.publicKey)).toString('base64')}\n-----END PUBLIC KEY-----`
+  return { publicKey, sign }
 }
 
 describe('verifyWaffoWebhook', () => {
+  beforeEach(() => vi.spyOn(Date, 'now').mockReturnValue(NOW))
+  afterEach(() => vi.restoreAllMocks())
   const body = JSON.stringify({ eventId: 'evt_1', eventType: 'order.completed', mode: 'test', data: {} })
 
   it('接受平台私钥签名的事件并返回 payload', async () => {
     const { publicKey, sign } = await signingPair()
-    const payload = await verifyWaffoWebhook(body, await sign(NOW, body), 'test', { nowMs: NOW, publicKey })
+    const payload = await verifyWaffoWebhook(body, await sign(NOW, body), 'test', { publicKey })
     expect(payload.eventId).toBe('evt_1')
   })
 
@@ -31,32 +34,32 @@ describe('verifyWaffoWebhook', () => {
     const { publicKey, sign } = await signingPair()
     const header = await sign(NOW, body)
     const tampered = body.replace('evt_1', 'evt_2')
-    await expect(verifyWaffoWebhook(tampered, header, 'test', { nowMs: NOW, publicKey })).rejects.toThrow('invalid signature')
+    await expect(verifyWaffoWebhook(tampered, header, 'test', { publicKey })).rejects.toThrow('signature')
   })
 
   it('拒绝超出时间窗口的重放与未来时间戳', async () => {
     const { publicKey, sign } = await signingPair()
     const stale = NOW - 46 * 60 * 1000
-    await expect(verifyWaffoWebhook(body, await sign(stale, body), 'test', { nowMs: NOW, publicKey })).rejects.toThrow('timestamp')
+    await expect(verifyWaffoWebhook(body, await sign(stale, body), 'test', { publicKey })).rejects.toThrow('timestamp')
     const future = NOW + 2 * 60 * 1000
-    await expect(verifyWaffoWebhook(body, await sign(future, body), 'test', { nowMs: NOW, publicKey })).rejects.toThrow('timestamp')
+    await expect(verifyWaffoWebhook(body, await sign(future, body), 'test', { publicKey })).rejects.toThrow('timestamp')
   })
 
   it('拒绝缺失或格式错误的签名头', async () => {
     await expect(verifyWaffoWebhook(body, null, 'test')).rejects.toBeInstanceOf(WebhookVerificationError)
-    await expect(verifyWaffoWebhook(body, 'garbage', 'test')).rejects.toThrow('malformed')
-    await expect(verifyWaffoWebhook(body, `t=${NOW},v1=***`, 'test', { nowMs: NOW })).rejects.toBeInstanceOf(WebhookVerificationError)
+    await expect(verifyWaffoWebhook(body, 'garbage', 'test')).rejects.toThrow('signature')
+    await expect(verifyWaffoWebhook(body, `t=${NOW},v1=***`, 'test')).rejects.toBeInstanceOf(WebhookVerificationError)
   })
 
   it('拒绝 test 事件打到 prod 环境（mode 不一致）', async () => {
     const { publicKey, sign } = await signingPair()
-    await expect(verifyWaffoWebhook(body, await sign(NOW, body), 'prod', { nowMs: NOW, publicKey })).rejects.toThrow('mode mismatch')
+    await expect(verifyWaffoWebhook(body, await sign(NOW, body), 'prod', { publicKey })).rejects.toThrow('mode mismatch')
   })
 
   it('内置平台公钥可正常导入，并拒绝非平台签名', async () => {
     const { sign } = await signingPair()
     for (const environment of ['test', 'prod'] as const) {
-      await expect(verifyWaffoWebhook(body, await sign(NOW, body), environment, { nowMs: NOW })).rejects.toThrow('invalid signature')
+      await expect(verifyWaffoWebhook(body, await sign(NOW, body), environment)).rejects.toThrow('signature')
     }
   })
 })
@@ -129,7 +132,7 @@ describe('normalizeWaffoEvent', () => {
 describe('createWaffoProvider.createCheckout', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  // 商户私钥可能是 PKCS#1（BEGIN RSA PRIVATE KEY）或 PKCS#8；PKCS#1 走手写的 DER 包装，必须产出可被公钥验证的签名
+  // SDK 必须兼容已有 PKCS#1 / PKCS#8 配置，并产出可被公钥独立验证的签名
   it.each(['pkcs1', 'pkcs8'] as const)('%s 私钥签出的请求可被对应公钥验证', async (type) => {
     const { privateKey, publicKey } = generateKeyPairSync('rsa', {
       modulusLength: 2048,
@@ -143,10 +146,10 @@ describe('createWaffoProvider.createCheckout', () => {
       return new Response(JSON.stringify({ data }), { status: 200 })
     })
     const env = {
-      WAFFO_MERCHANT_ID: 'mer_1',
+      WAFFO_MERCHANT_ID: 'MER_aaaaaaaaaaaaaaaaaaaaaa',
       // 环境变量里通常是单行、用字面量 \n 分隔
       WAFFO_PRIVATE_KEY: privateKey.replace(/\n/g, '\\n'),
-      WAFFO_PRODUCTS: JSON.stringify({ starter: 'prod_starter' }),
+      WAFFO_PRODUCTS: JSON.stringify({ starter: 'PROD_bbbbbbbbbbbbbbbbbbbbbb' }),
     } as unknown as Env
 
     const result = await createWaffoProvider(env).createCheckout({
@@ -163,16 +166,32 @@ describe('createWaffoProvider.createCheckout', () => {
       const bodyHash = createHash('sha256').update(call.body).digest('base64')
       const verifier = createVerify('RSA-SHA256').update(`POST\n${path}\n${call.headers.get('x-timestamp')}\n${bodyHash}`)
       expect(verifier.verify(publicKey, call.headers.get('x-signature')!, 'base64')).toBe(true)
-      expect(call.headers.get('x-merchant-id')).toBe('mer_1')
+      expect(call.headers.get('x-merchant-id')).toBe('MER_aaaaaaaaaaaaaaaaaaaaaa')
+      expect(call.headers.get('x-idempotency-key')).toMatch(/^[a-f0-9]{64}$/)
     }
     const session = JSON.parse(calls.find((c) => c.url.endsWith('/create-session'))!.body)
-    expect(session).toMatchObject({ productId: 'prod_starter', orderMerchantExternalId: 'ord_1', metadata: { orderId: 'ord_1' } })
+    expect(session).toMatchObject({ productId: 'PROD_bbbbbbbbbbbbbbbbbbbbbb', orderMerchantExternalId: 'ord_1', metadata: { orderId: 'ord_1' } })
+  })
+
+  it('SDK 的服务商错误不会把请求数据泄漏到 API 错误中', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ errors: [{ message: 'sensitive-provider-data', layer: 'sdk' }] }), { status: 401 }))
+    const provider = createWaffoProvider({ WAFFO_MERCHANT_ID: 'MER_aaaaaaaaaaaaaaaaaaaaaa', WAFFO_PRIVATE_KEY: privateKey, WAFFO_PRODUCTS: '{"starter":"PROD_bbbbbbbbbbbbbbbbbbbbbb"}' } as unknown as Env)
+    await expect(provider.createCheckout({
+      order: { id: 'ord_1', packageId: 'starter', credits: 18, amountCents: 699, currency: 'USD' },
+      user: { id: 'usr_1', email: 'a@example.com', name: null },
+      successUrl: 'https://example.com/s', cancelUrl: 'https://example.com/c',
+    })).rejects.toMatchObject({ status: 502, message: 'Waffo request failed' })
   })
 
   it('套餐未配置 Waffo 产品时返回 503，不发起请求', async () => {
     const fetchSpy = vi.fn()
     vi.stubGlobal('fetch', fetchSpy)
-    const env = { WAFFO_MERCHANT_ID: 'mer_1', WAFFO_PRIVATE_KEY: 'x', WAFFO_PRODUCTS: '{}' } as unknown as Env
+    const env = { WAFFO_MERCHANT_ID: 'MER_aaaaaaaaaaaaaaaaaaaaaa', WAFFO_PRIVATE_KEY: 'x', WAFFO_PRODUCTS: '{}' } as unknown as Env
     await expect(
       createWaffoProvider(env).createCheckout({
         order: { id: 'ord_1', packageId: 'starter', credits: 100, amountCents: 990, currency: 'USD' },
@@ -207,7 +226,7 @@ describe('createWaffoProvider.fetchPaidEvent', () => {
       calls.push({ url, headers: new Headers(init.headers), body: String(init.body) })
       return new Response(JSON.stringify(reply), { status: 200 })
     })
-    const provider = createWaffoProvider({ WAFFO_MERCHANT_ID: 'mer_1', WAFFO_PRIVATE_KEY: privateKey } as unknown as Env)
+    const provider = createWaffoProvider({ WAFFO_MERCHANT_ID: 'MER_aaaaaaaaaaaaaaaaaaaaaa', WAFFO_PRIVATE_KEY: privateKey } as unknown as Env)
 
     const found = await provider.fetchPaidEvent!({ id: 'ord_1', packageId: 'starter', providerSessionId: 'ses_1' })
     expect(found?.event).toMatchObject({

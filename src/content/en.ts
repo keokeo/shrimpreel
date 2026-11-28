@@ -275,6 +275,17 @@ export function en(s: S) {
         yearly: { name: 'Yearly', tagline: 'Best value for regular creators' },
       } as Record<string, { name: string; tagline: string }>,
       renewalNote: 'Subscriptions renew automatically at the price shown until you cancel. Unused monthly credits do not roll over.',
+      // 定价页 JSON-LD（WebPage → Service → OfferCatalog → Offer，见 lib/seo.ts 的 pricingJsonLd）；不进页面正文，但会被搜索引擎和 AI 引用，必须与页面事实一致
+      schema: {
+        serviceName: `${k} AI video generation`,
+        serviceType: 'AI video generation',
+        serviceDescription: `One-time credit packs for ${b}. 1 credit = 1 second of video; credits never expire, and failed renders are refunded automatically.${
+          s.signupBonusCredits > 0 ? ` New accounts may receive ${s.signupBonusCredits} free credits.` : ''
+        }`,
+        catalogName: `${b} credit packs`,
+        offerName: (name: string, credits: number) => `${name} – ${credits} credits`,
+        offerDescription: (credits: number, makes: string) => `${credits} credits${makes ? ` (${makes})` : ''}. One-time purchase; credits never expire.`,
+      },
     },
     faq: {
       title: 'Questions, answered',

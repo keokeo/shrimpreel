@@ -7,6 +7,7 @@ import { GENERATION_ID_PATTERN } from '#/lib/xmp'
 import { exportFileName, exportUserData } from './account-export'
 import { adminRoutes } from './admin'
 import { runHealthCheck } from './alerts'
+import { userHasPaidOrder } from './anti-abuse'
 import { backupDatabase } from './backup'
 import { classifyTouch, deviceFromUserAgent, requestAttribution, sanitizeTouch } from './attribution'
 import { deletedEmailHash, endSession, loadSessionUser, publicUser, startSession, upsertUser } from './auth'
@@ -131,6 +132,9 @@ app.get('/api/me', async (c) => {
   const settings = await getSettings(c.env)
   const clientId = googleClientId(c.env) ?? null
   const oneTapNonce = !user && clientId ? issueOneTapNonce(c) : null
+  const siteKey = turnstileSiteKey(c.env)
+  // 与 /api/generations 的校验同一条件：免费用户生成前要过人机验证（见 src/server/anti-abuse.ts 第 4 层）
+  const requireGenerationCaptcha = Boolean(siteKey && user && user.role !== 'admin' && !(await userHasPaidOrder(c.env.DB, user.id)))
   c.header('Cache-Control', 'no-store')
   return c.json({
     user: user ? publicUser(user) : null,
@@ -139,7 +143,8 @@ app.get('/api/me', async (c) => {
       googleClientId: clientId,
       devLogin: !isProduction(c.env),
       paymentProvider: settings.paymentProvider || c.env.PAYMENT_PROVIDER,
-      turnstileSiteKey: turnstileSiteKey(c.env),
+      turnstileSiteKey: siteKey,
+      requireGenerationCaptcha,
       notice: publicNotice(settings),
     },
   })
@@ -183,6 +188,7 @@ app.get('/api/auth/google/callback', async (c) => {
       googleSub: profile.sub,
       country: c.req.header('cf-ipcountry') ?? null,
       locale: null,
+      signupIp: c.req.header('cf-connecting-ip') ?? null,
       attribution: requestAttribution(c, 'first'),
       referral: await requestReferral(c),
     })
@@ -219,6 +225,7 @@ app.post('/api/auth/google/one-tap', async (c) => {
     googleSub: profile.sub,
     country: c.req.header('cf-ipcountry') ?? null,
     locale: null,
+    signupIp: c.req.header('cf-connecting-ip') ?? null,
     attribution: requestAttribution(c, 'first'),
     referral: await requestReferral(c),
   })
@@ -288,7 +295,7 @@ app.post('/api/generations', async (c) => {
   const settings = await getSettings(c.env)
   assertOpen(settings, user)
   await rateLimit(c.env.GENERATE_LIMITER, user.id)
-  const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown }>(c)
+  const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown; turnstileToken?: string }>(c)
   // 生成前必须同意（照片是本人或已获许可、对方成年）：服务端留存同意时间和当时的文案原文
   if (body.consent !== true) throw new ApiError(400, 'consent_required')
   // 不带 styleId 用默认风格；带了但不存在报错，不悄悄换风格
@@ -321,6 +328,10 @@ app.post('/api/generations', async (c) => {
   if ((active?.n ?? 0) >= MAX_ACTIVE_JOBS_PER_USER) throw new ApiError(429, 'too_many_active_jobs')
   const cap = settings.generationDailyCap
   if (cap > 0 && (await generationsToday(db, nowIso())) >= cap) throw new ApiError(429, 'daily_limit')
+  // 免费用户（没有已付订单）提交生成要过 Turnstile，付费用户与管理员免验证；没配 TURNSTILE_SITE_KEY 时 verifyTurnstile 直接放行
+  if (turnstileSiteKey(c.env) && user.role !== 'admin' && !(await userHasPaidOrder(db, user.id))) {
+    await verifyTurnstile(c.env, body.turnstileToken, c.req.header('cf-connecting-ip'))
+  }
   await rememberLocale(c.env, user, body.locale)
 
   const providerId = videoProviderIdForStyle(c.env, style)
@@ -833,6 +844,8 @@ app.post('/api/t/visit', async (c) => {
 app.post('/api/webhooks/waffo', async (c) => {
   const raw = await c.req.text()
   const payload = await verifyWaffoWebhook(raw, c.req.header('x-waffo-signature'), waffoEnvironment(c.env))
+  // 同一商户下多个店铺共用 webhook 时，只处理本站店铺的事件（签名已验证，返回 200 让 Waffo 不再重试）
+  if (c.env.WAFFO_STORE_ID && payload.storeId !== c.env.WAFFO_STORE_ID) return c.json({ received: true, status: 'ignored' })
   const result = await processPaymentEvent(c.env, 'waffo', normalizeWaffoEvent(payload), raw)
   return c.json({ received: true, ...result })
 })

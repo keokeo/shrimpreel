@@ -1,30 +1,13 @@
-// Waffo Pancake（Merchant of Record）。只用 WebCrypto，不依赖 Node SDK，可直接跑在 Workers。
-// 签名协议参考 @waffo/pancake-ts：RSA-SHA256 over `POST\n{path}\n{timestampSec}\n{base64(sha256(body))}`
+// Waffo Pancake：结账、查单、订阅与 webhook 使用官方 SDK；仅在服务端导入。
+import { WaffoPancake, WaffoPancakeError, verifyWebhook } from '@waffo/pancake-ts'
 import { findPlan, site } from '#/config/site'
-import { ApiError, base64Decode, base64Encode, cleanSecret, parseJsonRecord, sha256Hex } from '../util'
-import { displayToMinor, minorToDisplay } from './amount'
-import type {
-  CheckoutInput,
-  CheckoutResult,
-  PaidEvent,
-  PaidLookup,
-  PaymentEvent,
-  PaymentProvider,
-  RefundRequest,
-  RefundRequestResult,
-  SubscriptionStatus,
-} from './types'
+import { ApiError, cleanSecret, parseJsonRecord, sha256Hex } from '../util'
+import { displayToMinor } from './amount'
+import { submitWaffoMerchantRefund } from './waffo-refund'
+import type { CheckoutInput, CheckoutResult, PaidEvent, PaidLookup, PaymentEvent, PaymentProvider, SubscriptionStatus } from './types'
 import { WebhookVerificationError } from './types'
 
-const BASE_URL = 'https://api.waffo.ai'
-const TOKEN_PATH = '/v1/actions/auth/issue-session-token'
-const SESSION_PATH = '/v1/actions/checkout/create-session'
-const REFUND_PATH = '/v1/actions/refund-ticket/create-ticket'
-const GRAPHQL_PATH = '/v1/graphql'
-const CANCEL_SUBSCRIPTION_PATH = '/v1/actions/subscription-order/cancel-order'
-
-// 实测（test 环境）：payments 按 orderMerchantExternalId 过滤，不需要 storeId；status 有 succeeded / canceled，
-// 金额是展示格式字符串，snapshotAmountDetails.total 为含税实收
+// GraphQL 必须显式检查 errors；HTTP 200 也可能查询失败。
 const PAYMENTS_QUERY = `query ($ref: String!) {
   payments(filter: { orderMerchantExternalId: { eq: $ref } }, limit: 10) {
     id orderId status orderMerchantExternalId snapshotAmountDetails { total currency }
@@ -35,16 +18,33 @@ export function createWaffoProvider(env: Env): PaymentProvider {
   const merchantId = cleanSecret(env.WAFFO_MERCHANT_ID)
   const privateKey = cleanSecret(env.WAFFO_PRIVATE_KEY)
   const products = parseJsonRecord(env.WAFFO_PRODUCTS)
+  // 延迟初始化：没配置的套餐先返回 503，不能在构造时泄漏密钥解析错误。
+  const client = () => {
+    if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
+    try {
+      return new WaffoPancake({
+        merchantId,
+        privateKey,
+        environment: waffoEnvironment(env),
+        fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(20_000) }),
+      })
+    } catch {
+      throw new ApiError(503, 'payment_not_configured', 'Invalid Waffo credentials')
+    }
+  }
   return {
     id: 'waffo',
     async createCheckout(input: CheckoutInput): Promise<CheckoutResult> {
-      if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
       const productId = products[input.order.packageId]
       if (!productId) throw new ApiError(503, 'payment_not_configured', `No Waffo product for ${input.order.packageId}`)
-      const key = importSigningKey(privateKey)
-      const [token, session] = await Promise.all([
-        signedPost<{ token: string }>(merchantId, key, TOKEN_PATH, { productId, buyerIdentity: input.user.id }),
-        signedPost<{ sessionId: string; checkoutUrl: string }>(merchantId, key, SESSION_PATH, {
+      const sdk = client()
+      // 同一订单一分钟内重试复用收银台；新窗口允许重新取到有效 token。
+      const key = `checkout:${input.order.id}:${Math.floor(Date.now() / 60_000)}`
+      const tokenKey = await sha256Hex(`${key}:token`)
+      const sessionKey = await sha256Hex(`${key}:session`)
+      const [token, session] = await sdkCall(() => Promise.all([
+        sdk.auth.issueSessionToken({ productId, buyerIdentity: input.user.id }, { idempotencyKey: tokenKey }),
+        sdk.checkout.createSession({
           productId,
           currency: input.order.currency,
           buyerEmail: input.user.email,
@@ -52,65 +52,52 @@ export function createWaffoProvider(env: Env): PaymentProvider {
           expiresInSeconds: 30 * 60,
           orderMerchantExternalId: input.order.id,
           metadata: { orderId: input.order.id, userId: input.user.id, packageId: input.order.packageId, site: site.domain },
-        }),
-      ])
+        }, { idempotencyKey: sessionKey }),
+      ]))
       if (!token.token || !session.checkoutUrl) throw new ApiError(502, 'payment_provider_error', 'Invalid Waffo response')
-      return { url: `${session.checkoutUrl}#token=${token.token}`, sessionId: session.sessionId ?? null }
+      return { url: `${session.checkoutUrl}#token=${encodeURIComponent(token.token)}`, sessionId: session.sessionId ?? null }
     },
-    // Waffo 规则：支付成功 14 天内、每笔支付只能有一次退款（可部分），API 提交的退款自动审批
-    // https://docs.waffo.ai/api-reference/endpoints/refunds/create-refund-ticket
-    async refund(input: RefundRequest): Promise<RefundRequestResult> {
+    async refund(input) {
       if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
-      const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
-        paymentId: input.providerPaymentId,
-        reason: input.reason,
-        requestedAmount: { amount: minorToDisplay(input.amountCents, input.currency), currency: input.currency },
-        // 同一订单同一金额的重复提交在 60 秒幂等窗口内命中同一个请求
-        refundTicketMerchantExternalId: `${input.orderId}:${input.amountCents}`,
-      })
-      return { refundId: null, ticketId: ticket?.id ?? null, status: ticket?.status ?? 'processing' }
+      return submitWaffoMerchantRefund(merchantId, privateKey, input)
     },
-    // 按创建收银台时传的 orderMerchantExternalId（= 本站订单号）查付款；查询不带幂等键，避免 60 秒内拿到缓存的旧结果
     async fetchPaidEvent(order): Promise<PaidLookup | null> {
-      if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
-      const data = await signedPost<{ payments?: unknown }>(
-        merchantId,
-        importSigningKey(privateKey),
-        GRAPHQL_PATH,
-        { query: PAYMENTS_QUERY, variables: { ref: order.id } },
-        { idempotent: false },
-      )
-      const payments = Array.isArray(data.payments) ? (data.payments as Array<Record<string, unknown>>) : []
+      const result = await sdkCall(() => client().graphql.query<{ payments?: unknown }>({ query: PAYMENTS_QUERY, variables: { ref: order.id } }))
+      if (result.errors?.length || !result.data) throw new ApiError(502, 'payment_provider_error', 'Waffo payment lookup failed')
+      const payments = Array.isArray(result.data.payments) ? result.data.payments as Array<Record<string, unknown>> : []
       const paid = payments.find((pay) => pay.status === 'succeeded' && pay.orderMerchantExternalId === order.id)
       if (!paid) return null
       const event = waffoPaidEventFromPayment(paid, order.id)
-      // 订阅首单：Waffo 的订阅就是这张 ORD_ 订单（续费也挂在它下面），查到的付款按订阅首付入账
       if (findPlan(order.packageId) && event.providerOrderId) event.subscription = { providerSubscriptionId: event.providerOrderId }
       return { event, raw: paid }
     },
-    // 商户取消：active 到当期结束才终止（状态先变 canceling），past_due 立即终止
-    // https://docs.waffo.ai/api-reference/endpoints/subscriptions/cancel-subscription
     async cancelSubscription(subscription) {
-      if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
-      await signedPost(merchantId, importSigningKey(privateKey), CANCEL_SUBSCRIPTION_PATH, { orderId: subscription.providerSubscriptionId })
+      const idempotencyKey = await sha256Hex(`cancel:${subscription.providerSubscriptionId}:${Math.floor(Date.now() / 60_000)}`)
+      await sdkCall(() => client().orders.cancelSubscription({ orderId: subscription.providerSubscriptionId }, {
+        idempotencyKey,
+      }))
     },
-    // 撤销取消（reactivate-order）只接受买家的 session token，商户 API Key 调不了，所以不实现 resumeSubscription，
-    // 由买家在客户门户里恢复。门户 token 按下单时的 buyerIdentity（= 本站用户 ID）签发
-    // https://docs.waffo.ai/guides/customer-portal-sso
+    // 撤销取消仍由买家在门户操作，商户 API Key 不能扩大为买家权限。
     async portalUrl(subscription) {
-      if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
       const storeId = cleanSecret(env.WAFFO_STORE_ID)
       if (!storeId) throw new ApiError(503, 'payment_not_configured', 'WAFFO_STORE_ID missing')
-      const data = await signedPost<{ token?: string; portalUrl?: string }>(
-        merchantId,
-        importSigningKey(privateKey),
-        TOKEN_PATH,
-        { storeId, buyerIdentity: subscription.user.id, purpose: 'portal' },
-        { idempotent: false },
-      )
-      if (!data.token || !data.portalUrl) throw new ApiError(502, 'payment_provider_error', 'Invalid Waffo portal response')
-      return `${data.portalUrl}#token=${data.token}`
+      const { portalUrl } = await sdkCall(() => client().auth.createCustomerPortalLink({ storeId, buyerIdentity: subscription.user.id }))
+      if (!portalUrl) throw new ApiError(502, 'payment_provider_error', 'Invalid Waffo portal response')
+      return portalUrl
     },
+  }
+}
+
+async function sdkCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call()
+  } catch (error) {
+    if (error instanceof ApiError) throw error
+    // SDK 错误可能包含请求数据，不能直接输出到日志或接口响应。
+    if (error instanceof WaffoPancakeError && error.status === 409) {
+      throw new ApiError(409, 'payment_provider_conflict', 'Waffo request conflicts with an existing operation')
+    }
+    throw new ApiError(502, 'payment_provider_error', 'Waffo request failed')
   }
 }
 
@@ -131,177 +118,28 @@ export function waffoPaidEventFromPayment(pay: Record<string, unknown>, orderId:
   }
 }
 
-async function signedPost<T>(
-  merchantId: string,
-  key: Promise<CryptoKey>,
-  path: string,
-  body: unknown,
-  options: { idempotent?: boolean } = {},
-): Promise<T> {
-  const bodyText = JSON.stringify(body)
-  const timestamp = String(Math.floor(Date.now() / 1000))
-  const bodyHash = base64Encode(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bodyText)))
-  const signature = base64Encode(
-    await crypto.subtle.sign(
-      { name: 'RSASSA-PKCS1-v1_5' },
-      await key,
-      new TextEncoder().encode(`POST\n${path}\n${timestamp}\n${bodyHash}`),
-    ),
-  )
-  const response = await fetch(`${BASE_URL}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Merchant-Id': merchantId,
-      'X-Timestamp': timestamp,
-      'X-Signature': signature,
-      // 60 秒窗口：同一请求的网络重试命中幂等，过期后重新下单能拿到新 token
-      ...(options.idempotent === false
-        ? {}
-        : { 'X-Idempotency-Key': await sha256Hex(`${merchantId}:${path}:${bodyText}:${Math.floor(Number(timestamp) / 60)}`) }),
-    },
-    body: bodyText,
-    signal: AbortSignal.timeout(20_000),
-  })
-  let envelope: { data?: unknown; errors?: Array<{ message?: string }> }
-  try {
-    envelope = (await response.json()) as typeof envelope
-  } catch {
-    throw new ApiError(502, 'payment_provider_error', `Waffo ${path} returned non-JSON (${response.status})`)
-  }
-  if (!response.ok || envelope.errors?.length || !envelope.data || typeof envelope.data !== 'object') {
-    const message = envelope.errors?.[0]?.message ?? `HTTP ${response.status}`
-    // 409 是业务冲突（如该支付已有退款单在处理），原样透传，便于后台看懂
-    if (response.status === 409) throw new ApiError(409, 'payment_provider_conflict', `Waffo ${path}: ${message}`)
-    throw new ApiError(502, 'payment_provider_error', `Waffo ${path}: ${message}`)
-  }
-  return envelope.data as T
-}
-
-function importSigningKey(raw: string) {
-  const normalized = raw.replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim()
-  const isPkcs1 = normalized.includes('BEGIN RSA PRIVATE KEY')
-  const der = base64Decode(normalized.replace(/-----(BEGIN|END) (RSA )?PRIVATE KEY-----/g, '').replace(/\s+/g, ''))
-  return crypto.subtle.importKey(
-    'pkcs8',
-    (isPkcs1 ? pkcs1ToPkcs8(der) : der).buffer as ArrayBuffer,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  )
-}
-
-function derLength(length: number) {
-  if (length < 128) return [length]
-  const bytes: number[] = []
-  for (let rest = length; rest > 0; rest = Math.floor(rest / 256)) bytes.unshift(rest & 0xff)
-  return [0x80 | bytes.length, ...bytes]
-}
-
-function der(tag: number, content: Uint8Array) {
-  return Uint8Array.from([tag, ...derLength(content.length), ...content])
-}
-
-function concat(...parts: Uint8Array[]) {
-  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
-  let offset = 0
-  for (const part of parts) {
-    out.set(part, offset)
-    offset += part.length
-  }
-  return out
-}
-
-function pkcs1ToPkcs8(pkcs1: Uint8Array) {
-  const rsaOid = Uint8Array.of(0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01)
-  const algorithm = der(0x30, concat(der(0x06, rsaOid), der(0x05, new Uint8Array())))
-  return der(0x30, concat(der(0x02, Uint8Array.of(0)), algorithm, der(0x04, pkcs1)))
-}
-
-// ---------- Webhook ----------
-// Waffo 用平台公钥签名（test / prod 两把），商户侧无需配置 webhook secret。
-
-const TEST_PUBLIC_KEY = `MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxnmRY6yMMA3lVqmAU6ZG
-b1sjL/+r/z6E+ZjkXaDAKiqOhk9rpazni0bNsGXwmftTPk9jy2wn+j6JHODD/WH/
-SCnSfvKkLIjy4Hk7BuCgB174C0ydan7J+KgXLkOwgCAxxB68t2tezldwo74ZpXgn
-F49opzMvQ9prEwIAWOE+kV9iK6gx/AckSMtHIHpUesoPDkldpmFHlB2qpf1vsFTZ
-5kD6DmGl+2GIVK01aChy2lk8pLv0yUMu18v44sLkO5M44TkGPJD9qG09wrvVG2wp
-OTVCn1n5pP8P+HRLcgzbUB3OlZVfdFurn6EZwtyL4ZD9kdkQ4EZE/9inKcp3c1h4
-xwIDAQAB`
-
-const PROD_PUBLIC_KEY = `MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz+xApdTIb4ua+DgZKQ54
-iBsD82ybyhGCLRETONW4Jgbb3A8DUM1LqBk6r/CmTOCHqLalTQHNigvP3R5zkDNX
-iRJz6gA4MJ/+8K0+mnEE2RISQzN+Qu65TNd6svb+INm/kMaftY4uIXr6y6kchtTJ
-dwnQhcKdAL2v7h7IFnkVelQsKxDdb2PqX8xX/qwd01iXvMcpCCaXovUwZsxH2QN5
-ZKBTseJivbhUeyJCco4fdUyxOMHe2ybCVhyvim2uxAl1nkvL5L8RCWMCAV55LLo0
-9OhmLahz/DYNu13YLVP6dvIT09ZFBYU6Owj1NxdinTynlJCFS9VYwBgmftosSE1U
-dwIDAQAB`
-
-const TOLERANCE_MS = 45 * 60 * 1000
-const FUTURE_TOLERANCE_MS = 60 * 1000
-
+// SDK 内置 test/prod 平台公钥；保留 45 分钟重试窗口和 1 分钟未来时钟容差。
 export type WaffoEnvironment = 'test' | 'prod'
-
-export interface WaffoVerifyOptions {
-  nowMs?: number
-  publicKey?: CryptoKey // 测试用：注入自签公钥
-}
 
 export async function verifyWaffoWebhook(
   rawBody: string,
   signatureHeader: string | null | undefined,
   environment: WaffoEnvironment,
-  options: WaffoVerifyOptions = {},
+  options: { publicKey?: string } = {},
 ): Promise<Record<string, unknown>> {
-  if (!signatureHeader) throw new WebhookVerificationError('missing X-Waffo-Signature')
-  let timestamp = ''
-  let value = ''
-  for (const pair of signatureHeader.split(',')) {
-    const index = pair.indexOf('=')
-    if (index === -1) continue
-    const key = pair.slice(0, index).trim()
-    if (key === 't') timestamp = pair.slice(index + 1).trim()
-    if (key === 'v1') value = pair.slice(index + 1).trim()
-  }
-  if (!timestamp || !value) throw new WebhookVerificationError('malformed X-Waffo-Signature')
-  const age = (options.nowMs ?? Date.now()) - Number(timestamp)
-  if (!Number.isFinite(age) || age > TOLERANCE_MS || age < -FUTURE_TOLERANCE_MS) {
-    throw new WebhookVerificationError('timestamp outside tolerance')
-  }
-  const publicKey = options.publicKey ?? (await importPublicKey(environment))
-  let signature: Uint8Array<ArrayBuffer>
+  let payload
   try {
-    signature = base64Decode(value)
+    payload = verifyWebhook(rawBody, signatureHeader, {
+      environment,
+      toleranceMs: 45 * 60 * 1000,
+      futureToleranceMs: 60 * 1000,
+      ...options,
+    })
   } catch {
-    throw new WebhookVerificationError('invalid signature encoding')
+    throw new WebhookVerificationError('invalid Waffo signature or timestamp')
   }
-  const valid = await crypto.subtle.verify(
-    { name: 'RSASSA-PKCS1-v1_5' },
-    publicKey,
-    signature,
-    new TextEncoder().encode(`${timestamp}.${rawBody}`),
-  )
-  if (!valid) throw new WebhookVerificationError('invalid signature')
-  const payload = JSON.parse(rawBody) as Record<string, unknown>
-  if (payload.mode && payload.mode !== environment) throw new WebhookVerificationError('mode mismatch')
-  return payload
-}
-
-const publicKeys = new Map<WaffoEnvironment, Promise<CryptoKey>>()
-function importPublicKey(environment: WaffoEnvironment) {
-  let key = publicKeys.get(environment)
-  if (!key) {
-    const pem = environment === 'test' ? TEST_PUBLIC_KEY : PROD_PUBLIC_KEY
-    key = crypto.subtle.importKey(
-      'spki',
-      base64Decode(pem.replace(/\s+/g, '')).buffer as ArrayBuffer,
-      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-      false,
-      ['verify'],
-    )
-    publicKeys.set(environment, key)
-  }
-  return key
+  if (payload.mode !== environment) throw new WebhookVerificationError('mode mismatch')
+  return { ...payload }
 }
 
 export function waffoEnvironment(env: Env): WaffoEnvironment {

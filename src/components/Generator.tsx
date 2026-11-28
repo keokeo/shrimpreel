@@ -9,6 +9,7 @@ import { useContent, useLocale, useLocalePath } from '#/lib/i18n'
 import { clearDraft, loadDraft, saveDraft } from '#/lib/photo-draft'
 import { signInHref, useSession } from '#/lib/session'
 import { PhoneUploadPanel } from './PhoneUploadPanel'
+import { Turnstile } from './Turnstile'
 import { AiBadge, ErrorText, GoogleIcon, LocalLink, Spinner, formatDate } from './ui'
 import { preparePhoto } from '#/lib/prepare-photo'
 
@@ -41,6 +42,10 @@ export function Generator({ styleId: controlledStyleId, onStyleChange }: { style
   const [error, setError] = useState<string | null>(null)
   const [generation, setGeneration] = useState<Generation | null>(null)
   const [phoneOpen, setPhoneOpen] = useState(false)
+  // 免费用户（没有已付订单）生成前要过 Turnstile，服务端在 /api/me 下发 requireGenerationCaptcha（见 server/anti-abuse.ts）
+  const needsCaptcha = Boolean(user && config?.turnstileSiteKey && config.requireGenerationCaptcha)
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null)
+  const [captchaReset, setCaptchaReset] = useState(0)
   const rootRef = useRef<HTMLElement>(null)
   const photosRef = useRef<Photos>([null, null])
   photosRef.current = photos
@@ -195,7 +200,9 @@ export function Generator({ styleId: controlledStyleId, onStyleChange }: { style
         }
         uploadIds.push(uploadId)
       }
-      const data = await api<{ generation: Generation }>('/api/generations', { json: { uploadIds, durationId: duration.id, styleId, locale, consent } })
+      const data = await api<{ generation: Generation }>('/api/generations', {
+        json: { uploadIds, durationId: duration.id, styleId, locale, consent, turnstileToken: needsCaptcha ? turnstileToken : undefined },
+      })
       track('generate_video', { style_id: styleId, duration_id: duration.id, credits: data.generation.creditsCost })
       draftClearedRef.current = photo.file
       await clearDraft()
@@ -205,6 +212,8 @@ export function Generator({ styleId: controlledStyleId, onStyleChange }: { style
       setError(errorCode(err))
       await refresh()
     } finally {
+      // Turnstile token 单次有效：不论成败都换一题
+      if (needsCaptcha) setCaptchaReset((n) => n + 1)
       setSubmitting(false)
     }
   }
@@ -373,16 +382,21 @@ export function Generator({ styleId: controlledStyleId, onStyleChange }: { style
             {g.ctaBuy}
           </LocalLink>
         ) : (
-          <button
-            type="button"
-            className="btn-primary w-full py-3.5"
-            disabled={busy || !photosReady || !consent}
-            onClick={generate}
-            data-testid="generate"
-          >
-            {submitting ? <Spinner /> : null}
-            <span>{g.ctaGenerate(duration.credits)}</span>
-          </button>
+          <>
+            {needsCaptcha && config?.turnstileSiteKey ? (
+              <Turnstile siteKey={config.turnstileSiteKey} onToken={setTurnstileToken} resetKey={captchaReset} />
+            ) : null}
+            <button
+              type="button"
+              className="btn-primary w-full py-3.5"
+              disabled={busy || !photosReady || !consent || (needsCaptcha && !turnstileToken)}
+              onClick={generate}
+              data-testid="generate"
+            >
+              {submitting ? <Spinner /> : null}
+              <span>{g.ctaGenerate(duration.credits)}</span>
+            </button>
+          </>
         )}
         {!loading && !user && photo ? (
           <p className="text-center text-xs text-muted" data-testid="generator-draft-kept">

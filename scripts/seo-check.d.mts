@@ -8,7 +8,7 @@ export interface SeoFinding {
 
 export interface SeoPage {
   path: string
-  kind: 'home' | 'article' | 'page'
+  kind: 'home' | 'pricing' | 'guides' | 'article' | 'page'
   title: string
   titleWidth: number
   descriptionWidth: number
@@ -28,5 +28,11 @@ export interface SeoCheckResult {
   errors: number
   warnings: number
 }
+
+export function checkPageJsonLd(
+  html: string,
+  options: { path: string; kind?: SeoPage['kind']; origin?: string; title?: string; description?: string },
+  report: (level: SeoFinding['level'], check: string, detail?: string) => void,
+): string[]
 
 export function runSeoCheck(options?: { base?: string; production?: boolean }): Promise<SeoCheckResult>

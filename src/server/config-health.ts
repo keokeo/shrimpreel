@@ -179,7 +179,11 @@ export function checkConfig(input: ConfigInput): ConfigIssue[] {
   } else error('OUTPUT_MODERATION', `未知的 OUTPUT_MODERATION=${outputModeration}，可选 frames、off`)
 
   if (vars('TURNSTILE_SITE_KEY')) requireSecrets(['TURNSTILE_SECRET_KEY'], 'Turnstile')
-  else warn('TURNSTILE_SITE_KEY', 'TURNSTILE_SITE_KEY 为空：留言和举报表单没有人机校验，只靠限流')
+  else warn('TURNSTILE_SITE_KEY', 'TURNSTILE_SITE_KEY 为空：留言和举报表单没有人机校验，免费用户生成也不要求人机验证，只靠限流')
+
+  // D1 备份方式（src/server/cron.ts）：r2 = Cron 每天导出到 R2；time-travel = 只依赖 D1 Time Travel（Workers 免费版建议）
+  const backupMode = (vars('D1_BACKUP_MODE') || 'r2').toLowerCase()
+  if (backupMode !== 'r2' && backupMode !== 'time-travel') error('D1_BACKUP_MODE', `未知的 D1_BACKUP_MODE=${backupMode}，可选 r2、time-travel`)
 
   // Umami 同域代理（可选）：只检查格式
   const umami = vars('UMAMI_ORIGIN')

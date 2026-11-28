@@ -24,12 +24,12 @@
 | `src/server/shares.ts`、`v.$shareId` 页 | `share` |
 | `src/server/admin.ts`、`src/server/reports.ts`、`src/routes/admin/` | `admin`、`data-management`、`attribution` |
 | `src/server/settings.ts`、`src/server/runtime-config.ts`、`src/server/probes.ts` | `settings` |
-| `src/server/auth.ts`、`src/server/google.ts`、`sign-in` 页 | `sign-in`、`admin` |
+| `src/server/auth.ts`、`src/server/google.ts`、`src/server/anti-abuse.ts`、`sign-in` 页 | `sign-in`、`admin`、`credits`、`generation` |
 | `src/server/email.ts`、`src/server/email-templates.ts`、`src/server/resend.ts` | `email` |
 | `src/server/alerts.ts`、`src/server/client-error.ts`、错误页、`src/lib/translate-guard.ts` | `alerts`、`client-errors` |
 | `src/server/csp.ts`、页面里的内联脚本 | `security-headers` |
 | `src/server/attribution.ts`、`src/lib/consent.ts` | `attribution` |
-| `src/server/seo.ts`、`src/content/*`、`src/config/site.ts`、页面路由和布局 | `seo` |
+| `src/server/seo.ts`、`src/server/prerender.ts`、`src/server.ts`、`src/content/*`、`src/config/site.ts`、页面路由和布局 | `seo`、`security-headers`（`src/server.ts` 是全站入口，收尾时跑完整 e2e） |
 | `dashboard/` 页 | `data-management`、`settings`、`share` |
 
 只改文档、`scripts/` 或单元测试时不用跑 e2e。
@@ -330,6 +330,7 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - `dodo.spec.ts` › `订阅：月付走真实收银台，webhook 激活订阅并发当月积分；取消续费和撤销同步到 Dodo，门户地址可打开，最后取消续费`（仅 `SANDBOX_WEBHOOK=1`）
   - 当期约一个月，周期来自 Dodo；当月积分的到期时间等于当期结束；取消、撤销后迟到的 `subscription.updated` 不把状态改回去，事件里没有 failed 或 mismatch。需要 API 密钥有 Subscriptions 写入。
 - `waffo.spec.ts` › `测试卡付款：点 Done 跳回结果页显示到账，积分只入账一次，再次查单不重复入账`
+  - 另设 `SANDBOX_WEBHOOK=1 SANDBOX_WAFFO_REFUND=1` 时接着在后台全额退款（商户退款适配 `waffo-refund.ts`），最多等 30 分钟 `refund.succeeded`，核对订单转 `refunded`、流水 `[+n, -n]`、余额回到付款前。
 - `waffo.spec.ts` › `拒付卡：Waffo 显示付款失败，查单不会把失败的付款当成到账，订单留在 pending`
 - `waffo.spec.ts` › `订阅：月付走真实收银台，webhook 激活订阅并发当月积分；门户地址可打开，取消续费后 Waffo 回 canceling`（仅 `SANDBOX_WEBHOOK=1`）
   - 首付事件是 `subscription.payment_succeeded`，只入账一次；状态事件校正周期后，当月积分的到期时间仍等于当期结束；`canResume` 为 false（撤销只能在门户里）；取消后收到 `subscription.canceling`，积分不变。
@@ -339,13 +340,13 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - `stripe.spec.ts` › `部分退款：退款 webhook 到达后按比例回收积分，订单仍是 paid；重放同一退款不重复回收`（仅 `SANDBOX_WEBHOOK=1`）
 - `stripe.spec.ts` › `订阅：月付走真实收银台，invoice.paid 建订阅并发当月积分；取消续费和撤销同步到 Stripe，门户地址可打开，最后取消续费`（仅 `SANDBOX_WEBHOOK=1`）
   - 首付只按 `invoice.paid` 入账一次；当月积分的到期时间等于当期结束；门户要先在 Stripe 后台保存配置。
-- Waffo 退款不进用例：退款异步（12–22 分钟），每笔支付只能退一次。
+- Waffo 退款默认不跑：退款异步（12–22 分钟），每笔支付只能退一次；需要验收时用上面的 `SANDBOX_WAFFO_REFUND=1`。
 
 ## 只由单元测试覆盖
 
 这些逻辑依赖外部服务或需要穷举边界，放在 `tests/unit`：
 
-- 支付商对接：Waffo、Dodo、Stripe 的验签（篡改、重放、时间窗、test/live 不符、密钥轮换）、事件映射和查单（`waffo.test.ts`、`dodo.test.ts`、`stripe.test.ts`）。Stripe 另测验签后按固定 API 版本重取对象、折扣与少付、订阅首付以 `invoice.paid` 为准、退款按 `re_` 幂等。
+- 支付商对接：Waffo、Dodo、Stripe 的验签（篡改、重放、时间窗、test/live 不符、密钥轮换）、事件映射和查单（`waffo.test.ts`、`dodo.test.ts`、`stripe.test.ts`）。Waffo 走官方 SDK：PKCS#1/PKCS#8 私钥签名可验证、写请求带幂等键、SDK 错误不泄漏请求数据；商户退款适配的签名、金额换算、外部单号、分钟内幂等键不变、409 透传（`waffo-refund.test.ts`）。Stripe 另测验签后按固定 API 版本重取对象、折扣与少付、订阅首付以 `invoice.paid` 为准、退款按 `re_` 幂等。
 - 退款规则：比例与四舍五入、按币种换算、退款单号格式、各支付商的退款期限、金额与商品核对（`refunds.test.ts`）。
 - 积分账务：先到期先扣、余额不足整体回滚、明细原路退回、Cron 作废幂等、退款先扣该订单的批次、迁移前的旧余额与旧任务，每步核对流水之和 = 缓存余额 = 批次剩余之和（`credits.test.ts`，在 `node:sqlite` 上执行全部迁移）。
 - 支付争议：Stripe（`charge.dispute.created` / `closed`、`radar.early_fraud_warning.created`，payment_intent 为空时经 Charge 补上）和 Dodo（`dispute.*`）的事件映射；opened 回收 / 重复不重复回收、被花掉的积分扣到 0、开启期间退款不二次回收、won / closed 补回、部分退款后胜诉不补、lost 不二次回收、事件乱序、争议先于付款抛错重试、欺诈预警在开关关闭时只通知不退款、开启时触发全额退款及其失败分支；管理员提醒邮件渲染（`disputes.test.ts`，每步核对余额 = 批次剩余之和 = 流水之和）。
@@ -358,6 +359,10 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - 发信重试：临时错误退避、永久错误不重试，邮件头注入（`email.test.ts`）。
 - 生产开关：生产和预发拒绝 mock（`providers.test.ts`）、弱 `SESSION_SECRET`（`security.test.ts`）、上线配置与 doctor（`config-health.test.ts`）、预发配置与 robots（`staging.test.ts`）。
 - 登录：Google 授权码流程的 PKCE 与 nonce、One Tap 的 nonce（`google.test.ts`）；账号以 Google `sub` 为准、注销过的邮箱重新注册不发赠送（`auth.test.ts`）。
+- 注册赠送防刷：一次性邮箱 0 赠送、`+tag` / Gmail 点号别名只领一次（并发撞唯一索引时降级为不送分建号）、同一 IPv4 / IPv6 /64 每 24 小时上限（D1 + KV，窗口滚出后恢复）、没有 IP 时只做邮箱两层、赠送为 0 时不写哈希、付费用户识别（`anti-abuse.test.ts`）。
+- Cron 错峰：唯一 `*/5` 按分钟分三档、重任务互不同档、一小时内覆盖全部任务、`D1_BACKUP_MODE=time-travel` 不导出、两份 wrangler 配置的队列每批一条（`cron.test.ts`）。
+- 营销页预渲染：模板化与回填逐字节一致、只对无查询串的 GET/HEAD 生效、缺文件回到 SSR；Worker 入口的 nonce、地区同意、安全头、PVUV 爬虫上报、staging noindex、www/http 一步 301 且不带 noindex、`/__prerender/*` 对外 404（`prerender.test.ts`）。发布构建的端到端核对由 `npm run build:release` 自带的 verify 步骤完成。
+- 定价页 Schema 与 seo-check：`WebPage → Service → OfferCatalog → Offer`、省略 `eligibleQuantity`、只有 WebPage 带 `inLanguage`；seo-check 对 Product、availability、完全限定键、价格不符、FAQPage 与可见正文不一致报错；响应级 noindex 规则与正式域名规范化（`seo-schema.test.ts`）。
 - 成片 AI 标记与输出审核：XMP box 的大小、UUID 与可解析性，`size=0` 的末尾 box 跳过并 warn，二次调用不重复追加，读取后对象被覆盖时放弃追加；抽帧时间点、逐帧审核、任一帧拒绝即停、审核服务 503 向上抛（队列重试）、`MODERATION_PROVIDER=none` 跳过、缺绑定或抽帧失败不放行；轮询到成片后拒绝则删成片并退积分、通过则追加 XMP（`xmp.test.ts`、`output-review.test.ts`；上线检查规则在 `config-health.test.ts`）。
 - 成片下载：服务商返回的成片超过大小上限时不写 R2，没有 Content-Length 时边读边计数（`output-download.test.ts`）。
 - 运维：D1 导出的 SQL 转义与备份文件命名（`backup.test.ts`）；付款即时通知按 webhook 地址识别 Telegram、飞书、Discord，报错里不带地址（`chat-notify.test.ts`）。
@@ -373,13 +378,13 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 | 真实视频生成和 `/api/webhooks/fal`、`/api/webhooks/yir`、`/api/webhooks/nanoapi` 的成功回调 | 需要 `FAL_KEY`、`YIR_API_KEY` 或 `NANOAPI_API_KEY`，每次调用要付费；e2e 用 mock 服务商，靠轮询完成 | yir 的提交、查询、错误映射、实际成本和两步走（合成首帧 → 动作参考）有 provider 契约单元测试（`yir.test.ts`，按 yir 文档构造响应），进入下一步的落库由 `jobs.test.ts` 覆盖；NanoAPI 的创建、去重、查询、错误映射和成本有 `nanoapi.test.ts`，2026-10-25 用真实 key 经隧道手动跑通一单（webhook、转存 R2、实际成本、列表去重字段）；smoke 巡检检查未签名回调返回 401 | fal、yir 的 webhook 回调在第一个热词站上线后观察 |
 | 真实发信与投递 | 本地 `send_email` binding 只模拟发送 | e2e 断言发件箱记录；单元测试覆盖渲染和重试 | 线上验证随第一个热词站 |
 | Google OAuth 与 One Tap 登录 | 需要真实 Google 账号，e2e 用 dev 登录 | 单元测试覆盖跳转校验、PKCE、nonce 和按 `sub` 绑定 | 线上验证随第一个热词站 |
-| Turnstile 浏览器端校验 | 需要真实站点密钥 | 服务端校验的单元测试 | 线上验证 |
+| Turnstile 浏览器端校验，含免费用户生成前的人机验证（付费用户、管理员免验证） | 需要真实站点密钥；模板默认不配 `TURNSTILE_SITE_KEY`，生成接口的校验分支在 e2e 里不触发 | 服务端校验的单元测试；付费用户识别由 `anti-abuse.test.ts` 覆盖 | 热词站配好站点密钥后，用新账号生成一次（应出现验证）、付款后再生成一次（应免验证） |
 | 成片输出审核的真实抽帧（Cloudflare Media Transformations 绑定） | 绑定在本地只有 remote 模式，会连 Cloudflare 并可能计费；模板默认不声明，e2e 的 `OUTPUT_MODERATION=mock` 只验证拒绝后的失败与退款路径 | `output-review.test.ts` 用假的 `MEDIA_TRANSFORM` 验证抽帧时间点、逐帧审核和失败语义；上线检查在 `frames` 缺绑定时报错 | 热词站声明绑定、设 `OUTPUT_MODERATION=frames` 后用 staging 实测一条（含 100 MB 附近的成片和成片短于预期时长的情况） |
 | OpenAI 图片审核的真实调用 | 需要 `OPENAI_API_KEY` | e2e 用 mock 拒绝；单元测试覆盖响应解析和失败时拒绝 | 线上验证 |
 | 运营参数在线上的生效延迟 | 本地 KV 没有边缘缓存，保存后立即生效；线上 `cacheTtl` 60 秒的实际表现要在部署后看 | 保存时直接刷新 KV；单元测试覆盖缓存读写 | 线上验证随第一个热词站 |
 | fal、yir、NanoAPI、OpenAI 的测试连接 | 需要真实 key | `probes.test.ts` 按文档构造响应 | 第一个热词站配好 key 后在后台点一次 |
 | 限流（`UPLOAD_LIMITER`、`GENERATE_LIMITER`、`AUTH_LIMITER`） | 要在 60 秒内打满额度；本地 binding 的计数是否和线上一致没有核实过 | 无 | 线上手工验证 |
-| Queues 真实重试与死信、Cron 真实触发 | 真实死信要重试 10 次（约 35 分钟） | 用 `/api/dev/dead-letter`、`/api/dev/sweep`、`/api/dev/health-check` 等模拟 | 无 |
+| Queues 真实重试与死信、Cron 真实触发与按分钟错峰 | 真实死信要重试 10 次（约 35 分钟）；错峰依赖线上 `controller.cron` 和触发时刻 | 用 `/api/dev/dead-letter`、`/api/dev/sweep`、`/api/dev/health-check` 等模拟；分派逻辑由 `cron.test.ts` 覆盖 | 热词站上线后在 Workers Logs 看一小时内 12 次调用各自的任务 |
 | 真实支付商的争议与欺诈预警 webhook | Stripe test 模式可用特殊卡（`4000 0000 0000 0259` 等）触发拒付，Dodo 的 test 模式触发不了；Waffo 没有公开的拒付事件，不处理 | 事件映射与入账逻辑的单元测试（按文档构造 payload，未用真实 payload 核对）；mock e2e 走同一套入账 | Stripe 沙盒带隧道时手动触发一次拒付，核对 payload 与订单关联；第一个热词站遇到真实拒付后核对 |
 | 成片 XMP 标记与 `/verify` 验证页 | 模板默认关闭 `aiMetadata`，CI 的 e2e 不覆盖 XMP 写入和验证页 | `xmp.test.ts`（写入、解析、流式追加）；站点开启后 `ai-label.spec.ts` 的开启用例自动生效 | 面向欧盟用户的站点开启后跑一次 `ai-label.spec.ts` |
 | Cookie 同意横幅 | 模板没有填 `ga4Id`，横幅不显示 | `consent.test.ts`（含按国家取默认值）；归因 Cookie 的同意逻辑由 `attribution-consent.test.ts` 覆盖 | 热词站填了 `ga4Id` 后手工检查，带 `cf-ipcountry: US` 和 `DE` 各访问一次 |
@@ -388,3 +393,4 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 | 付款即时通知的真实发送 | 需要真实的 Telegram、飞书或 Discord webhook | `chat-notify.test.ts` 按各平台文档构造请求 | 热词站配置 webhook 后付一单测试款 |
 | 移动端视口、Firefox 和 Safari | 只跑 Desktop Chrome，控制运行时间 | 无 | 按需加 project |
 | 线上真实域名巡检 | 模板不部署 | smoke 巡检已在本地生产模式跑通 | 第一个热词站上线后执行 |
+| 注册赠送防刷的真实 IP 与 Google 注册 | e2e 用 dev 登录、本机地址，不带 `cf-connecting-ip`，IP 层不生效；模板默认 `signupBonusCredits` 为 0 | `anti-abuse.test.ts` 在 `node:sqlite` 上跑全部迁移验证四层 | 开了注册赠送的站点上线后看后台新用户的积分与 Workers Logs 的 `signup bonus withheld` |

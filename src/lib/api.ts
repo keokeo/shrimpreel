@@ -61,6 +61,8 @@ export type ClientConfig = {
   devLogin: boolean
   paymentProvider: string
   turnstileSiteKey: string | null
+  // 免费用户生成前需要 Turnstile（付费用户、管理员为 false；没配站点密钥时为 false）
+  requireGenerationCaptcha?: boolean
   // 后台运营参数里的维护模式和全站公告（按语言，空字符串表示不显示）
   notice: { maintenance: boolean; checkoutPaused: boolean; announcement: Partial<Record<string, string>> }
 }

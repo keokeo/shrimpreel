@@ -1,0 +1,103 @@
+// SDK 0.27 尚无商户退款方法。保留已有商户退款传输；不能改用买家退款 API，否则审批语义会改变。
+import { ApiError, base64Decode, base64Encode, sha256Hex } from '../util'
+import { minorToDisplay } from './amount'
+import type { RefundRequest, RefundRequestResult } from './types'
+
+const BASE_URL = 'https://api.waffo.ai'
+const REFUND_PATH = '/v1/actions/refund-ticket/create-ticket'
+
+export async function submitWaffoMerchantRefund(merchantId: string, privateKey: string, input: RefundRequest): Promise<RefundRequestResult> {
+  const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
+    paymentId: input.providerPaymentId,
+    reason: input.reason,
+    requestedAmount: { amount: minorToDisplay(input.amountCents, input.currency), currency: input.currency },
+    refundTicketMerchantExternalId: `${input.orderId}:${input.amountCents}`,
+  })
+  return { refundId: null, ticketId: ticket?.id ?? null, status: ticket?.status ?? 'processing' }
+}
+
+async function signedPost<T>(
+  merchantId: string,
+  key: Promise<CryptoKey>,
+  path: string,
+  body: unknown,
+  options: { idempotent?: boolean } = {},
+): Promise<T> {
+  const bodyText = JSON.stringify(body)
+  const timestamp = String(Math.floor(Date.now() / 1000))
+  const bodyHash = base64Encode(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bodyText)))
+  const signature = base64Encode(
+    await crypto.subtle.sign(
+      { name: 'RSASSA-PKCS1-v1_5' },
+      await key,
+      new TextEncoder().encode(`POST\n${path}\n${timestamp}\n${bodyHash}`),
+    ),
+  )
+  const response = await fetch(`${BASE_URL}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Merchant-Id': merchantId,
+      'X-Timestamp': timestamp,
+      'X-Signature': signature,
+      // 60 秒窗口：同一请求的网络重试命中幂等，过期后重新下单能拿到新 token
+      ...(options.idempotent === false
+        ? {}
+        : { 'X-Idempotency-Key': await sha256Hex(`${merchantId}:${path}:${bodyText}:${Math.floor(Number(timestamp) / 60)}`) }),
+    },
+    body: bodyText,
+  })
+  let envelope: { data?: unknown; errors?: Array<{ message?: string }> }
+  try {
+    envelope = (await response.json()) as typeof envelope
+  } catch {
+    throw new ApiError(502, 'payment_provider_error', `Waffo ${path} returned non-JSON (${response.status})`)
+  }
+  if (!response.ok || envelope.errors?.length || !envelope.data || typeof envelope.data !== 'object') {
+    const message = envelope.errors?.[0]?.message ?? `HTTP ${response.status}`
+    // 409 是业务冲突（如该支付已有退款单在处理），原样透传，便于后台看懂
+    if (response.status === 409) throw new ApiError(409, 'payment_provider_conflict', `Waffo ${path}: ${message}`)
+    throw new ApiError(502, 'payment_provider_error', `Waffo ${path}: ${message}`)
+  }
+  return envelope.data as T
+}
+
+function importSigningKey(raw: string) {
+  const normalized = raw.replace(/\\n/g, '\n').replace(/\r\n/g, '\n').trim()
+  const isPkcs1 = normalized.includes('BEGIN RSA PRIVATE KEY')
+  const der = base64Decode(normalized.replace(/-----(BEGIN|END) (RSA )?PRIVATE KEY-----/g, '').replace(/\s+/g, ''))
+  return crypto.subtle.importKey(
+    'pkcs8',
+    (isPkcs1 ? pkcs1ToPkcs8(der) : der).buffer as ArrayBuffer,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  )
+}
+
+function derLength(length: number) {
+  if (length < 128) return [length]
+  const bytes: number[] = []
+  for (let rest = length; rest > 0; rest = Math.floor(rest / 256)) bytes.unshift(rest & 0xff)
+  return [0x80 | bytes.length, ...bytes]
+}
+
+function der(tag: number, content: Uint8Array) {
+  return Uint8Array.from([tag, ...derLength(content.length), ...content])
+}
+
+function concat(...parts: Uint8Array[]) {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0))
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
+function pkcs1ToPkcs8(pkcs1: Uint8Array) {
+  const rsaOid = Uint8Array.of(0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01)
+  const algorithm = der(0x30, concat(der(0x06, rsaOid), der(0x05, new Uint8Array())))
+  return der(0x30, concat(der(0x02, Uint8Array.of(0)), algorithm, der(0x04, pkcs1)))
+}

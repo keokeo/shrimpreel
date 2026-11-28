@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
+import { site } from '#/config/site'
 import { seoRoutes } from '#/server/seo'
 
 type Config = Record<string, unknown> & { name: string; vars: Record<string, string> }
@@ -67,11 +68,17 @@ describe.skipIf(!hasStaging)('wrangler.staging.jsonc', () => {
 })
 
 describe('robots.txt', () => {
-  const robots = async (APP_ENV: string) => (await seoRoutes.request('/robots.txt', {}, { APP_ENV } as unknown as Env)).text()
+  const origin = `https://${site.domain}`
+  const robots = async (APP_ENV: string, url = `${origin}/robots.txt`, SITE_URL = origin) =>
+    (await seoRoutes.request(url, {}, { APP_ENV, SITE_URL } as unknown as Env)).text()
 
-  it('只有 production 允许抓取，staging 与正式站内容相同，必须整体禁止', async () => {
+  it('只有 production 的正式 HTTPS 主域允许抓取，staging、workers.dev 和 www 别名必须整体禁止', async () => {
     expect(await robots('production')).toMatch(/^Allow: \/$/m)
     expect(await robots('staging')).toMatch(/^Disallow: \/$/m)
     expect(await robots('development')).toMatch(/^Disallow: \/$/m)
+    // 同一份生产代码经 workers.dev、www 或 SITE_URL 没改成正式域名时也不能被收录
+    expect(await robots('production', 'https://video-template.example.workers.dev/robots.txt')).toMatch(/^Disallow: \/$/m)
+    expect(await robots('production', `https://www.${site.domain}/robots.txt`)).toMatch(/^Disallow: \/$/m)
+    expect(await robots('production', `${origin}/robots.txt`, 'http://localhost:3000')).toMatch(/^Disallow: \/$/m)
   })
 })

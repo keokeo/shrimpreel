@@ -4,6 +4,27 @@ Notable changes to the template. Derived sites pick them up with `git merge` fro
 
 中文说明在每条下方。
 
+## 2026-11-28
+
+### Added: production modules from live sites
+
+Five generic modules backported from sites running on the Workers free plan; brand names, domains and ids were removed. See "Production modules" in the README.
+
+- **Waffo SDK**: `@waffo/pancake-ts` 0.27.0 for checkout, order lookup, subscriptions, the portal and webhook verification; merchant refunds keep the signed call in `src/server/payments/waffo-refund.ts`. Webhooks from other stores are ignored when `WAFFO_STORE_ID` is set. New `npm run dev:waffo`; `scripts/waffo-setup.mjs` uses the SDK.
+- **Sign-up bonus anti-abuse** (`src/server/anti-abuse.ts`): disposable domains, canonical-email dedupe, per-IP / IPv6-/64 24 h cap, Turnstile for users without a paid order when generating.
+- **Prerendered marketing pages**: `npm run build:release` (now used by `npm run deploy`); `src/server/prerender.ts`, `scripts/build-release.mjs`, `scripts/local-worker.mjs`.
+- **One staggered Cron**: `src/server/cron.ts` dispatches the single `*/5` trigger by UTC minute; `D1_BACKUP_MODE` (`r2` | `time-travel`); the dead-letter consumer now takes one message per batch; `new-site.mjs --ratelimit-base`.
+- **SEO/GEO**: pricing `WebPage` + `Service` + `OfferCatalog` JSON-LD without `eligibleQuantity`; response-level `X-Robots-Tag` (indexable only on the production HTTPS origin) and a one-step 301 from www/http; `seo:check` validates JSON-LD nodes, the pricing schema, FAQ visibility, hreflang targets and query-string canonicals; Cloudflare Web Analytics only loads on the production domain.
+
+Upgrading a site:
+- Merge upstream, `npm install`, then `npm run db:migrate:remote` (new migration `0020_anti_abuse.sql`, adds two nullable columns and two indexes to `users`).
+- `wrangler.jsonc`: take the template's `assets` block (`/__prerender/*` in `run_worker_first`, `html_handling: "none"`), add `D1_BACKUP_MODE` to `vars` (`time-travel` on the free plan), and set the dead-letter consumer's `max_batch_size` to 1. Keep a single `*/5 * * * *` cron.
+- Content: add `pricing.schema` to `src/content/en.ts` and `zh.ts` (typecheck fails otherwise) and rewrite it for the site.
+- `isIndexable(env)` is now `isIndexable(env, url)`: production pages are only indexable when `SITE_URL` is `https://<site.domain>` and the request uses that origin.
+
+新增：从线上站回流的 5 项生产模块（Waffo SDK、注册赠送防刷、营销页预渲染、单 Cron 错峰与免费版防爆、SEO/GEO 校验与定价页 Schema），说明见 README“生产模块”。
+站点升级：合并 upstream 后 `npm install`、`npm run db:migrate:remote`（新迁移 `0020_anti_abuse.sql`）；`wrangler.jsonc` 采用模板的 `assets`、加 `D1_BACKUP_MODE`（免费版用 `time-travel`）、死信消费者 `max_batch_size` 改 1；两份文案补 `pricing.schema`（不补 typecheck 报错）；`isIndexable` 多了请求 URL 参数，只有 `SITE_URL` 为 `https://<site.domain>` 且请求同源时可收录。
+
 ## 2026-11-12
 
 ### Fixed: SEO e2e when the trend article has its own FAQ

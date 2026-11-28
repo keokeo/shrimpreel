@@ -14,7 +14,11 @@
   "assets": {
     "directory": "./dist/client",
     "binding": "ASSETS",
-    "run_worker_first": ["/api/*", "/demo/*.mp4"]
+    // /__prerender/*：发布构建（npm run build:release）预渲染的营销页模板，只由 Worker 读取并填入 nonce（src/server/prerender.ts），
+    // 必须先进 Worker：直接由静态资源层返回会丢掉 www→根域 301、noindex、安全头和 CSP nonce，Worker 对外访问这个前缀一律 404
+    "run_worker_first": ["/api/*", "/__prerender/*", "/demo/*.mp4"],
+    // 静态资源里只有预渲染模板是 HTML：按原文件名读取，不做 .html 省略和尾斜杠重定向（页面的尾斜杠 301 由 Worker 统一处理）
+    "html_handling": "none"
   },
   "vars": {
     // staging 按生产行为运行（禁用 mock 和开发登录），但 robots.txt 禁止抓取
@@ -43,7 +47,10 @@
     // 有 OPENAI_API_KEY 后改为 openai
     "MODERATION_PROVIDER": "none",
     // 成片输出审核：frames | off。frames 需要 "media": { "binding": "MEDIA_TRANSFORM" } 绑定，见 wrangler.jsonc 的说明
-    "OUTPUT_MODERATION": "off"
+    "OUTPUT_MODERATION": "off",
+    // D1 备份：r2（默认，Cron 每天把全库导出到 R2 的 backups/d1/）| time-travel（只依赖 D1 Time Travel，Workers 免费版建议用它，
+    // 避免 Cron 里随数据量增长的全库导出超 CPU；免费版可回到 7 天内任意分钟），见 src/server/cron.ts 与 docs/env.md
+    "D1_BACKUP_MODE": "r2"
   },
   "d1_databases": [
     {
@@ -65,7 +72,7 @@
         "max_retries": 10,
         "dead_letter_queue": "video-template-staging-jobs-dlq"
       },
-      { "queue": "video-template-staging-jobs-dlq", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }
+      { "queue": "video-template-staging-jobs-dlq", "max_batch_size": 1, "max_batch_timeout": 5, "max_retries": 3 }
     ]
   },
   "ratelimits": [

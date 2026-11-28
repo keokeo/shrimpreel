@@ -140,7 +140,7 @@ npx wrangler r2 object put <name>-media/templates/<file>.mp4 --file seed/templat
 npx wrangler r2 object put <name>-media/templates/<file>.m4a --file seed/templates/<file>.m4a --content-type audio/mp4 --remote   # 背景音乐（如有）
 ```
 
-- `ratelimits[].namespace_id` 在同一账号内要唯一，多个站点不要共用同一组数字。
+- `ratelimits[].namespace_id` 在同一账号内要唯一，多个站点不要共用同一组数字。`scripts/new-site.mjs` 按项目名派生一段，和同账户其他站点冲突时用 `--ratelimit-base <n>` 指定。
 - 密钥：`SESSION_SECRET`、`GOOGLE_CLIENT_SECRET`、`WAFFO_MERCHANT_ID`、`WAFFO_PRIVATE_KEY`、`DODO_API_KEY`、`DODO_WEBHOOK_SECRET`、`FAL_KEY`；用 Stripe 时是 `STRIPE_SECRET_KEY`、`STRIPE_WEBHOOK_SECRET`；按需加 `YIR_API_KEY`（`VIDEO_PROVIDER=yir`）、`NANOAPI_API_KEY`（`VIDEO_PROVIDER=nanoapi`）、`OPENAI_API_KEY`（图片审核）、`TURNSTILE_SECRET_KEY`。可以逐个 `npx wrangler secret put <NAME>`，也可以用 `scripts/sync-secrets.mjs` 一次同步：
   ```bash
   cp .dev.vars.example .dev.vars.production     # 填上线用的值；.dev.vars.* 已被 .gitignore 忽略
@@ -158,7 +158,7 @@ npx wrangler r2 object put <name>-media/templates/<file>.m4a --file seed/templat
   - 检查 `APP_ENV`、`SITE_URL` 与 `site.domain` 是否一致、是否误用 mock、所选支付/视频/审核服务商需要的密钥、`*_PRODUCTS` 是否覆盖全部积分包、绑定和资源 id 是否还是占位值、Cron 与死信队列、站点文件里没填完的 `TODO(site)`、工作区未提交改动（`production` 下直接报错，本地调试可加 `--allow-dirty` 跳过），以及远端 D1 是否还有未应用的 migration。
   - 密钥只用 `wrangler secret list` 核对名字，不读取值。需要已登录 wrangler；首次部署时 Worker 还不存在，先写密钥（`wrangler secret put` 或 `sync-secrets --apply --overwrite`，都会创建 Worker）。`--offline` 跳过所有远端查询，`-c wrangler.staging.jsonc` 检查预发配置。
   - 后台概览的“上线配置检查”卡片按运行时 env 跑同一套规则（规则在 `src/server/config-health.ts`），还会检查 `SESSION_SECRET` 强度；只显示问题，不显示任何值。
-- 部署：`npm run deploy`。在 Cloudflare 控制台给 Worker 绑定自定义域名，`SITE_URL` 和 `site.domain` 要与之一致（canonical、sitemap 和 CSRF 同源校验都依赖它）。
+- 部署：`npm run deploy`（体检 → `npm run build:release` 预渲染营销页 → `wrangler deploy`，见“生产模块”）。在 Cloudflare 控制台给 Worker 绑定自定义域名，`SITE_URL` 和 `site.domain` 要与之一致（canonical、sitemap 和 CSRF 同源校验都依赖它）。
   - 上线时把 `wrangler.jsonc` 的 `vars` 改成生产值（`APP_ENV=production`、正式域名、真实服务商）。dev server（本地开发、e2e、CI）不读这些值：`vite.config.ts` 的 `LOCAL_DEV_VARS` 把环境、域名、服务商、支付商的 test/live 环境（固定为 test）、管理员、发件地址、Google 和 Turnstile 换成开发值，开发登录和 mock 照常可用。要在本地试真实服务商，写进 `.dev.vars` 覆盖。
 - `APP_ENV=production` 或 `staging` 时，若仍配置 `mock` 支付、`mock` 视频或 `mock` 审核，下单、生成和上传会返回 503；开发登录、mock 支付接口和 `/checkout/mock` 页面返回 404。`robots.txt` 只在 production 放开抓取。
 - 部署后巡检：`SMOKE_BASE_URL=https://<domain> npm run test:smoke`，预发加 `SMOKE_EXPECT=staging`。
@@ -230,6 +230,16 @@ SMOKE_BASE_URL=https://video-template-staging.<子域名>.workers.dev SMOKE_EXPE
   - Stripe 不是 MoR：销售税和发票由你负责。退款没有固定期限，可多次部分退款；退款从 Stripe 余额扣，余额不足时挂起为 pending。
   - 订阅按 `invoice.paid` 入账。客户门户要先在 Settings → Billing → Customer portal 保存一次配置才能打开。受限 Key（`rk_`）需要的权限见 [docs/payments.md](docs/payments.md) 的“Stripe”。
 - **fal、yir、NanoAPI**：webhook 只当作“该查一下了”的信号，结果总是用 `FAL_KEY`、`YIR_API_KEY` 或 `NANOAPI_API_KEY` 重新拉取。另外每 5 分钟的 Cron 会补查卡住的任务，超过 45 分钟判失败并退积分。
+
+## 生产模块
+
+从跑在 Workers 免费版（每请求 10ms CPU、全账户 5 条 Cron 触发器）上的站点回流，全部通用，站点差异仍只放在 `site.ts`、文案和 `wrangler.jsonc`。
+
+1. **Waffo 官方 SDK**（`@waffo/pancake-ts`）：结账会话、买家 token、GraphQL 查单、取消订阅、客户门户和 webhook 验签走 SDK，写请求显式传幂等键，20 秒超时，错误不回显凭据。配了 `WAFFO_STORE_ID` 时忽略同一商户其他店铺的回调。商户退款保留 `src/server/payments/waffo-refund.ts` 的签名请求（SDK 没有商户退款，改用买家退款 API 会改变审批语义）。`npm run dev:waffo` 按 `.dev.vars` 里 `SITE_URL` 的端口用 Waffo test 模式起 dev server；`scripts/waffo-setup.mjs` 用 SDK 建商品。见 [docs/payments.md](docs/payments.md)。
+2. **注册赠送防刷**（`src/server/anti-abuse.ts`，迁移 `0020_anti_abuse.sql`）。只决定送不送分，不拦注册和付费：① 一次性邮箱域名 0 赠送积分；② 规范化邮箱（去 `+tag`、Gmail 去点）只领一次，加盐 SHA-256 存 `users.bonus_email_hash`（唯一索引）；③ 同一 IPv4 / IPv6 /64 每 24 小时最多 2 次（D1 计数 + KV 时间戳）；④ 没有已付订单的用户生成前要过 Turnstile（配了 `TURNSTILE_SITE_KEY` 时），付费用户和管理员免验证。
+3. **营销页构建期预渲染**（`src/server/prerender.ts`、`scripts/build-release.mjs`、`scripts/local-worker.mjs`）。`npm run build:release` 构建后在本地 workerd（不访问 Cloudflare 账户）把首页、定价、指南、文章和条款页渲染一遍，存成带 `__SR_CSP_NONCE__` / `__SR_CONSENT_DEFAULT__` 占位符的 `dist/client/__prerender/*.html`。请求仍由 Worker 返回（`assets.run_worker_first` 含 `/__prerender/*`，`html_handling: none`），www→根域和去尾斜杠 301、正式域以外 noindex、安全头、每次请求的 CSP nonce、地区同意默认值和 PVUV 爬虫上报都保留，只是把 React SSR 换成读模板。`vite dev` 和普通 `npm run build` 没有模板，自动回到 SSR。
+4. **单 Cron 错峰与免费版防爆**（`src/server/cron.ts`）。唯一的 `*/5 * * * *` 按 UTC 分钟分派：每次补投卡住任务；5/20/35/50 分加清理与对账；10/25/40/55 分加通知重试和健康检查；整点加媒体留存和备份。`D1_BACKUP_MODE=time-travel` 不做每日全库导出，改为依赖 D1 Time Travel（免费版建议）。两个队列消费者（含死信）每批一条。
+5. **SEO/GEO 校验与 Schema**：`/pricing` 输出 `WebPage` → `Service` → `OfferCatalog` → `Offer`（不用 `Product`，省略 `eligibleQuantity`，只有 `WebPage` 带 `inLanguage`；文案在内容文件的 `pricing.schema`）。只有正式 HTTPS 主域上 sitemap 里的页面不带 `X-Robots-Tag: noindex`，www/http 跳根域的 301 也不带。`npm run seo:check` 新增逐节点 JSON-LD 校验、定价页结构、`FAQPage` 问答与 SSR 可见正文一致、hreflang 目标、带查询参数页面的 canonical，以及 `--production` 下的规范化跳转。Cloudflare Web Analytics（`cfBeaconToken`）只在正式 HTTPS 域名加载；Clarity 仍是可选（`clarityId`）。
 
 ## 关键设计
 

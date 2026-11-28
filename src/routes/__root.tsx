@@ -7,7 +7,7 @@ import { Footer } from '#/components/Footer'
 import { Nav } from '#/components/Nav'
 import { LocalLink } from '#/components/ui'
 import { site } from '#/config/site'
-import { CONSENT_REQUIRED, clarityBootstrapScript, consentDefault, ga4BootstrapScript, pvuvBootstrapScript, type Consent } from '#/lib/consent'
+import { CONSENT_REQUIRED, cfBeaconBootstrapScript, clarityBootstrapScript, consentDefault, ga4BootstrapScript, pvuvBootstrapScript, type Consent } from '#/lib/consent'
 import { installErrorReporting, reportClientError } from '#/lib/error-report'
 import { htmlLang, loadContent, localeFromPathname, useContent } from '#/lib/i18n'
 import { SessionProvider } from '#/lib/session'
@@ -23,13 +23,8 @@ function headScripts() {
   const { ga4Id, cfBeaconToken, umamiWebsiteId, clarityId, pvuvSiteId, pvuvScriptUrl, pvuvIngestUrl } = site.analytics
   // GA4 要等访客在同意横幅点“接受”后才加载（见 lib/consent.ts）
   if (ga4Id) scripts.push({ children: ga4BootstrapScript(ga4Id) })
-  if (cfBeaconToken) {
-    scripts.push({
-      src: 'https://static.cloudflareinsights.com/beacon.min.js',
-      defer: true,
-      'data-cf-beacon': JSON.stringify({ token: cfBeaconToken }),
-    })
-  }
+  // Cloudflare 无 Cookie 统计只在正式 HTTPS 域名加载，避免本地和预发请求混入正式统计
+  if (cfBeaconToken) scripts.push({ children: cfBeaconBootstrapScript(cfBeaconToken, site.domain) })
   // Umami 经本站 /s/ 代理（见 server/umami.ts），无 Cookie，不等同意
   if (umamiWebsiteId) scripts.push({ src: '/s/script.js', defer: true, 'data-website-id': umamiWebsiteId })
   // Clarity 录屏：未同意时无 Cookie 模式，只在正式域名上加载
