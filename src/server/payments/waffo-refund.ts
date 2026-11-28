@@ -8,14 +8,21 @@ const REFUND_PATH = '/v1/actions/refund-ticket/create-ticket'
 // 与 SDK 调用一致的 20 秒超时：服务商卡住时不让后台退款请求一直挂着
 export const WAFFO_REFUND_TIMEOUT_MS = 20_000
 
+// Waffo 商户退款工单外部单号：带本次尝试标识，webhook 回调带回 refundTicketMerchantExternalId 供精确关联
+export function waffoRefundExternalId(orderId: string, amountCents: number, attemptKey?: string | number | null) {
+  const attempt = attemptKey != null && String(attemptKey).trim() !== '' ? String(attemptKey).trim() : null
+  if (!attempt) return `${orderId}:${amountCents}`
+  const prefix = `${orderId}:${amountCents}:`
+  return attempt.startsWith(prefix) ? attempt : `${prefix}${attempt}`
+}
+
 export async function submitWaffoMerchantRefund(merchantId: string, privateKey: string, input: RefundRequest): Promise<RefundRequestResult> {
   // 幂等键和外部单号由订单、支付、金额与本次退款尝试标识共同推出：
   // - 同一笔进行中退款的网络超时、跨分钟重试复用同一 attemptKey，命中同一个键，不会建出第二张退款单；
   // - 已受理的退款工单若异步终结为失败/被拒，新一次同金额尝试携带新的 attemptKey，避免 Waffo 重放旧工单的 2xx 响应而锁死
-  const attempt = input.attemptKey != null && String(input.attemptKey).trim() !== '' ? String(input.attemptKey).trim() : null
-  const externalId = attempt ? `${input.orderId}:${input.amountCents}:${attempt}` : `${input.orderId}:${input.amountCents}`
+  const externalId = waffoRefundExternalId(input.orderId, input.amountCents, input.attemptKey)
   const idempotencyKey = await sha256Hex(
-    `waffo-refund:${merchantId}:${input.orderId}:${input.providerPaymentId}:${input.amountCents}:${input.currency}${attempt ? `:${attempt}` : ''}`,
+    `waffo-refund:${merchantId}:${input.providerPaymentId}:${input.currency}:${externalId}`,
   )
   const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
     paymentId: input.providerPaymentId,

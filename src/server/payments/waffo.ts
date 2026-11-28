@@ -204,6 +204,11 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         refundId: str(data.refundId) ?? eventId,
         refundAmountCents: displayToMinor(data.refundedAmount ?? data.amount, currency),
         originalAmountCents: displayToMinor(data.originalChargedAmount ?? record(data.originalPayment).total, currency),
+        ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id) ?? str(record(data.refundTicket).id),
+        attemptKey:
+          str(data.refundTicketMerchantExternalId) ??
+          str(record(data.ticket).refundTicketMerchantExternalId) ??
+          str(record(data.refundTicket).refundTicketMerchantExternalId),
       }
     case 'refund.failed':
     case 'refund.rejected':
@@ -218,7 +223,11 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         orderId,
         providerPaymentId: str(data.paymentId),
         refundId: str(data.refundId),
-        ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id),
+        ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id) ?? str(record(data.refundTicket).id),
+        attemptKey:
+          str(data.refundTicketMerchantExternalId) ??
+          str(record(data.ticket).refundTicketMerchantExternalId) ??
+          str(record(data.refundTicket).refundTicketMerchantExternalId),
         status,
         reason: str(data.reason) ?? str(data.failureReason) ?? str(data.message),
       }

@@ -104,6 +104,7 @@ async function applyEvent(env: Env, provider: PaymentProviderId, event: PaymentE
       orderId: order.id,
       provider,
       status: event.status,
+      attemptKey: event.attemptKey,
       ticketId: event.ticketId,
       refundId: event.refundId,
       error: event.reason,
@@ -190,6 +191,8 @@ async function applyEvent(env: Env, provider: PaymentProviderId, event: PaymentE
       orderId: order.id,
       provider,
       status: 'succeeded',
+      attemptKey: event.attemptKey,
+      ticketId: event.ticketId,
       refundId: event.refundId,
     })
     return { status: refunded ? 'processed' : 'duplicate', orderId: order.id }
@@ -838,16 +841,17 @@ async function batchWithOptional(db: D1Database, statements: D1PreparedStatement
 }
 
 // 向支付商发起退款并持久化本次尝试：
-// - 进行中（pending）的同金额退款在网络超时/5xx 重试时复用同一 attempt.id（相同幂等键与外部单号）；
-// - 一旦同步返回或异步 webhook 终结为 failed/rejected，该尝试关闭，下次同金额退款新建 attempt.id 与新幂等键，避免重放旧 2xx
+// - 进行中（pending）的同金额退款在网络超时/5xx 重试时复用同一 attempt.attemptKey（相同幂等键与外部单号）；
+// - 一旦同步返回或异步 webhook 按 attempt_key / ticket_id 精确终结为 failed/rejected，该尝试关闭，
+//   下次同金额退款新建 attempt 与新 attemptKey，避免重放旧 2xx，也不误伤同订单其他进行中的退款尝试
 export async function requestProviderRefund(
   db: D1Database,
   order: Pick<OrderRow, 'id' | 'package_id'>,
   provider: PaymentProvider,
   input: { providerPaymentId: string; amountCents: number; fullAmount: boolean; currency: string; reason: string },
-): Promise<RefundRequestResult & { attemptId: string }> {
+): Promise<RefundRequestResult & { attemptId: string; attemptKey: string }> {
   if (!provider.refund) throw new ApiError(409, 'refund_unsupported')
-  const attemptId = await acquireRefundAttempt(db, {
+  const attempt = await acquireRefundAttempt(db, {
     orderId: order.id,
     provider: provider.id,
     amountCents: input.amountCents,
@@ -861,7 +865,7 @@ export async function requestProviderRefund(
     fullAmount: input.fullAmount,
     currency: input.currency,
     reason: input.reason,
-    attemptKey: attemptId,
+    attemptKey: attempt.attemptKey,
   })
   const normalizedStatus = result.status.trim().toLowerCase()
   const finalStatus =
@@ -873,41 +877,45 @@ export async function requestProviderRefund(
            provider_refund_id = COALESCE(?, provider_refund_id), updated_at = ?
        WHERE id = ? AND status = 'pending'`,
     )
-    .bind(finalStatus, result.ticketId ?? null, result.refundId ?? null, nowIso(), attemptId)
+    .bind(finalStatus, result.ticketId ?? null, result.refundId ?? null, nowIso(), attempt.id)
     .run()
-  return { ...result, attemptId }
+  return { ...result, attemptId: attempt.id, attemptKey: attempt.attemptKey }
 }
 
 async function acquireRefundAttempt(
   db: D1Database,
   input: { orderId: string; provider: string; amountCents: number; currency: string },
-): Promise<string> {
-  const findPending = () =>
-    db
+): Promise<{ id: string; attemptKey: string }> {
+  const findPending = async () => {
+    const row = await db
       .prepare(
-        `SELECT id FROM refund_attempts
+        `SELECT id, attempt_key FROM refund_attempts
          WHERE order_id = ? AND provider = ? AND amount_cents = ? AND currency = ? AND status = 'pending'
          ORDER BY created_at DESC LIMIT 1`,
       )
       .bind(input.orderId, input.provider, input.amountCents, input.currency)
-      .first<{ id: string }>()
+      .first<{ id: string; attempt_key: string | null }>()
+    if (!row) return null
+    return { id: row.id, attemptKey: row.attempt_key ?? `${input.orderId}:${input.amountCents}:${row.id}` }
+  }
   const existing = await findPending()
-  if (existing) return existing.id
+  if (existing) return existing
   const id = createId('rfa')
+  const attemptKey = `${input.orderId}:${input.amountCents}:${id}`
   const now = nowIso()
   try {
     await db
       .prepare(
-        `INSERT INTO refund_attempts (id, order_id, provider, amount_cents, currency, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        `INSERT INTO refund_attempts (id, order_id, provider, amount_cents, currency, status, attempt_key, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
       )
-      .bind(id, input.orderId, input.provider, input.amountCents, input.currency, now, now)
+      .bind(id, input.orderId, input.provider, input.amountCents, input.currency, attemptKey, now, now)
       .run()
-    return id
+    return { id, attemptKey }
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error
     const raced = await findPending()
-    if (raced) return raced.id
+    if (raced) return raced
     throw error
   }
 }
@@ -918,12 +926,37 @@ async function settleRefundAttempt(
     orderId: string
     provider: PaymentProviderId
     status: 'succeeded' | 'failed' | 'rejected'
+    attemptKey?: string | null
     ticketId?: string | null
     refundId?: string | null
     error?: string | null
   },
 ) {
   const now = nowIso()
+  // 1) 优先按支付商回传的外部单号（Waffo refundTicketMerchantExternalId = attempt_key）精确匹配唯一尝试
+  if (input.attemptKey) {
+    const byKey = await db
+      .prepare(
+        `UPDATE refund_attempts
+         SET status = ?, provider_ticket_id = COALESCE(?, provider_ticket_id),
+             provider_refund_id = COALESCE(?, provider_refund_id), error = COALESCE(?, error), updated_at = ?
+         WHERE order_id = ? AND provider = ? AND (attempt_key = ? OR id = ?) AND status = 'pending'`,
+      )
+      .bind(
+        input.status,
+        input.ticketId ?? null,
+        input.refundId ?? null,
+        input.error ?? null,
+        now,
+        input.orderId,
+        input.provider,
+        input.attemptKey,
+        input.attemptKey,
+      )
+      .run()
+    if (byKey.meta.changes) return
+  }
+  // 2) 其次按 provider_ticket_id 精确匹配
   if (input.ticketId) {
     const byTicket = await db
       .prepare(
@@ -935,6 +968,7 @@ async function settleRefundAttempt(
       .run()
     if (byTicket.meta.changes) return
   }
+  // 3) 再次按 provider_refund_id 精确匹配
   if (input.refundId) {
     const byRefund = await db
       .prepare(
@@ -945,22 +979,24 @@ async function settleRefundAttempt(
       .run()
     if (byRefund.meta.changes) return
   }
-  const latest = await db
+  // 回调已带明确外部单号/工单号/退款单号但未命中 pending 行（例如重复/迟到回调或未知单号）：绝不回退去误关同订单其他进行中的尝试
+  if (input.attemptKey || input.ticketId || input.refundId) return
+  // 没有任何追踪标识时，只有该订单下明确只有唯一一条 pending 尝试才更新，存在多条时绝不猜测
+  const pending = await db
     .prepare(
       `SELECT id FROM refund_attempts
        WHERE order_id = ? AND provider = ? AND status = 'pending'
-       ORDER BY created_at DESC LIMIT 1`,
+       LIMIT 2`,
     )
     .bind(input.orderId, input.provider)
-    .first<{ id: string }>()
-  if (!latest) return
+    .all<{ id: string }>()
+  if (pending.results.length !== 1) return
   await db
     .prepare(
-      `UPDATE refund_attempts SET status = ?, provider_ticket_id = COALESCE(?, provider_ticket_id),
-       provider_refund_id = COALESCE(?, provider_refund_id), error = COALESCE(?, error), updated_at = ?
+      `UPDATE refund_attempts SET status = ?, error = COALESCE(?, error), updated_at = ?
        WHERE id = ? AND status = 'pending'`,
     )
-    .bind(input.status, input.ticketId ?? null, input.refundId ?? null, input.error ?? null, now, latest.id)
+    .bind(input.status, input.error ?? null, now, pending.results[0]!.id)
     .run()
 }
 
@@ -1006,6 +1042,17 @@ export function planRefund(order: RefundableOrder, refund: Pick<RefundInput, 'am
 }
 
 async function findOrder(db: D1Database, provider: PaymentProviderId, event: Exclude<PaymentEvent, { kind: 'ignored' | 'subscription' }>) {
+  // 退款回调带了外部尝试单号（refundTicketMerchantExternalId）时，优先直接按 attempt_key 反查订单
+  if ((event.kind === 'refunded' || event.kind === 'refund_failed') && event.attemptKey) {
+    const order = await db
+      .prepare(
+        `SELECT o.* FROM refund_attempts a JOIN orders o ON o.id = a.order_id
+         WHERE a.provider = ? AND (a.attempt_key = ? OR a.id = ?) LIMIT 1`,
+      )
+      .bind(provider, event.attemptKey, event.attemptKey)
+      .first<OrderRow>()
+    if (order) return order
+  }
   // 订阅续费的退款事件里 orderId 仍是首单号（checkout 元数据跟着订阅走），先按支付号找到具体那一期的订单
   if ((event.kind === 'refunded' || event.kind === 'refund_failed' || event.kind === 'disputed' || event.kind === 'fraud_warning') && event.providerPaymentId) {
     const order = await db

@@ -294,7 +294,8 @@ app.post('/api/uploads', async (c) => {
 
 app.post('/api/generations', async (c) => {
   const user = requireUser(c)
-  const settings = await getSettings(c.env)
+  // 维护模式与每日上限门禁直读权威 D1，避免多实例下 KV 写/删故障导致旧缓存掩盖开关变更
+  const settings = await getSettings(c.env, { fresh: true })
   assertOpen(settings, user)
   await rateLimit(c.env.GENERATE_LIMITER, user.id)
   const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown; turnstileToken?: string }>(c)
@@ -534,7 +535,8 @@ app.post('/api/redeem', async (c) => {
 
 app.post('/api/checkout', async (c) => {
   const user = requireUser(c)
-  const settings = await getSettings(c.env)
+  // 维护模式、暂停收款和收款渠道开关门禁直读权威 D1，确保 KV 写/删失败时绝不被旧缓存放行
+  const settings = await getSettings(c.env, { fresh: true })
   assertCheckoutOpen(settings, user)
   await rateLimit(c.env.AUTH_LIMITER, `checkout:${user.id}`)
   const body = await readJson<{ packageId: string; locale: string }>(c)

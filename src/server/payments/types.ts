@@ -58,6 +58,8 @@ export type PaymentEvent =
       refundId: string | null // 同一笔退款的重试保持不变，作为积分回收的幂等键
       refundAmountCents: number | null // null = 全额
       originalAmountCents: number | null // 退款事件里带的原始实收金额（与 refundAmountCents 同币种）
+      ticketId?: string | null
+      attemptKey?: string | null // 支付商回传的外部退款单号（如 Waffo refundTicketMerchantExternalId）
     }
   | {
       // 退款工单/退款异步失败或被拒：终结进行中的退款尝试，允许之后使用新的幂等键发起同金额新尝试
@@ -68,6 +70,7 @@ export type PaymentEvent =
       providerPaymentId: string | null
       refundId: string | null
       ticketId: string | null
+      attemptKey?: string | null // 支付商回传的外部退款单号（如 Waffo refundTicketMerchantExternalId）
       status: 'failed' | 'rejected'
       reason: string | null
     }

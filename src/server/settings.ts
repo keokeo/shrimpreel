@@ -98,6 +98,11 @@ export const DEFAULT_SETTINGS: RuntimeSettings = {
 }
 
 const CACHE_KEY = 'settings:v1'
+const CACHE_TTL_SECONDS = 60
+// 当后台写入 D1 后 KV.put 与 KV.delete 均失败（例如 KV 写配额耗尽但读仍返回旧值）时，
+// 记录已脏的 KV / DB 绑定，后续读取立刻绕过旧 KV 缓存直读 D1，待 KV.put 恢复成功后再解除
+const staleKvs = new WeakSet<object>()
+const staleDbs = new WeakSet<object>()
 const fieldOf = (key: string) => SETTING_FIELDS.find((f) => f.key === key)
 
 function isValid(field: SettingField, value: unknown) {
@@ -158,15 +163,19 @@ async function loadStored(db: D1Database) {
 }
 
 // KV 只是缓存：读、写失败（限额、短暂故障、坏 JSON）都不能让注册、登录、下单等入口 500。
-// 读失败回退 D1；D1 也失败时用 site.ts 的默认值（DEFAULT_SETTINGS），只记日志，不回写缓存
-export async function getSettings(env: Env): Promise<RuntimeSettings> {
+// 读失败回退 D1；D1 也失败时用 site.ts 的默认值（DEFAULT_SETTINGS），只记日志，不回写缓存。
+// fresh=true（用于结账、生成等开关门禁）或当前绑定的 KV 缓存已知陈旧时，直接读权威 D1，绝不被旧 KV 缓存掩盖
+export async function getSettings(env: Env, options?: { fresh?: boolean }): Promise<RuntimeSettings> {
+  const bypassCache = Boolean(options?.fresh) || (env.KV != null && staleKvs.has(env.KV)) || (env.DB != null && staleDbs.has(env.DB))
   let stored: Record<string, unknown> | null = null
-  try {
-    stored = await env.KV.get<Record<string, unknown>>(CACHE_KEY, { type: 'json', cacheTtl: 60 })
-  } catch (error) {
-    console.warn('[settings] KV read failed, falling back to D1', error instanceof Error ? error.name : 'error')
+  if (!bypassCache) {
+    try {
+      stored = await env.KV.get<Record<string, unknown>>(CACHE_KEY, { type: 'json', cacheTtl: CACHE_TTL_SECONDS })
+    } catch (error) {
+      console.warn('[settings] KV read failed, falling back to D1', error instanceof Error ? error.name : 'error')
+    }
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) return mergeSettings(stored)
   }
-  if (stored && typeof stored === 'object' && !Array.isArray(stored)) return mergeSettings(stored)
   try {
     stored = await loadStored(env.DB)
   } catch (error) {
@@ -174,7 +183,9 @@ export async function getSettings(env: Env): Promise<RuntimeSettings> {
     return mergeSettings({})
   }
   try {
-    await env.KV.put(CACHE_KEY, JSON.stringify(stored))
+    await env.KV.put(CACHE_KEY, JSON.stringify(stored), { expirationTtl: CACHE_TTL_SECONDS })
+    if (env.KV) staleKvs.delete(env.KV)
+    if (env.DB) staleDbs.delete(env.DB)
   } catch (error) {
     console.warn('[settings] KV write failed', error instanceof Error ? error.name : 'error')
   }
@@ -272,10 +283,23 @@ export function registerSettingsAdminRoutes(routes: Hono<AppContext>) {
     }
     if (statements.length > 0) {
       await db.batch(statements)
+      const latest = await loadStored(db)
       try {
-        await c.env.KV.put(CACHE_KEY, JSON.stringify(await loadStored(db)))
+        await c.env.KV.put(CACHE_KEY, JSON.stringify(latest), { expirationTtl: CACHE_TTL_SECONDS })
+        if (c.env.KV) staleKvs.delete(c.env.KV)
+        staleDbs.delete(db)
       } catch (error) {
-        console.warn('[settings] KV cache refresh failed after save', error instanceof Error ? error.name : 'error')
+        console.warn('[settings] KV cache refresh failed after save, attempting delete', error instanceof Error ? error.name : 'error')
+        // KV.put 失败后先尝试删除旧缓存；若删除也失败，则标记当前绑定绕过 KV，防止继续读到旧值
+        try {
+          await c.env.KV.delete(CACHE_KEY)
+          if (c.env.KV) staleKvs.delete(c.env.KV)
+          staleDbs.delete(db)
+        } catch (deleteError) {
+          console.warn('[settings] KV cache delete failed, bypassing stale KV', deleteError instanceof Error ? deleteError.name : 'error')
+          if (c.env.KV) staleKvs.add(c.env.KV)
+          staleDbs.add(db)
+        }
       }
       await audit(c.env, admin, 'settings.update', 'settings', 'runtime', changes)
     }

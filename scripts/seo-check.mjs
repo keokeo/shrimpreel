@@ -62,28 +62,62 @@ const NON_VISIBLE_TAGS = new Set(['head', 'script', 'style', 'template', 'noscri
 const RESPONSIVE_SHOW_CLASS = /^(?:sm|md|lg|xl|2xl):(?:block|inline|inline-block|flex|inline-flex|grid|inline-grid|table|contents|list-item)$/
 const RESPONSIVE_VISIBLE_CLASS = /^(?:sm|md|lg|xl|2xl):visible$/
 
-function attrValue(attrs, name) {
-  const match = attrs.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i'))
-  return match ? decode(match[1] ?? match[2] ?? match[3] ?? '') : null
+// 词法扫描开始标签属性，严格区分属性名与双引号/单引号/无引号属性值，
+// 避免 title="Are there any hidden fees?" 等属性值里的单词被误判为 HTML 布尔属性 hidden
+function parseTagAttributes(attrs) {
+  const map = new Map()
+  if (!attrs) return map
+  const len = attrs.length
+  let i = 0
+  while (i < len) {
+    while (i < len && /[\s/]/.test(attrs[i])) i += 1
+    if (i >= len) break
+    const nameStart = i
+    while (i < len && !/[\s=/>"']/.test(attrs[i])) i += 1
+    const name = attrs.slice(nameStart, i).toLowerCase()
+    if (!name) {
+      i += 1
+      continue
+    }
+    while (i < len && /\s/.test(attrs[i])) i += 1
+    let value = ''
+    if (i < len && attrs[i] === '=') {
+      i += 1
+      while (i < len && /\s/.test(attrs[i])) i += 1
+      if (i < len && (attrs[i] === '"' || attrs[i] === "'")) {
+        const quote = attrs[i]
+        i += 1
+        const valStart = i
+        while (i < len && attrs[i] !== quote) i += 1
+        value = decode(attrs.slice(valStart, i))
+        if (i < len && attrs[i] === quote) i += 1
+      } else {
+        const valStart = i
+        while (i < len && !/[\s>]/.test(attrs[i])) i += 1
+        value = decode(attrs.slice(valStart, i))
+      }
+    }
+    if (!map.has(name)) map.set(name, value)
+  }
+  return map
 }
 
 function isHiddenElement(tag, attrs) {
   if (NON_VISIBLE_TAGS.has(tag)) return true
   if (!attrs) return false
-  // HTML hidden 属性（布尔或带值，如 hidden / hidden="" / hidden="hidden"）
-  if (/(?:^|\s)hidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?(?=\s|$)/i.test(attrs)) return true
-  // aria-hidden="true"（含裸写 aria-hidden，不误伤 aria-hidden="false"）
-  const ariaHidden = attrValue(attrs, 'aria-hidden')
-  if (ariaHidden !== null) {
-    if (ariaHidden.trim().toLowerCase() === 'true') return true
-  } else if (/(?:^|\s)aria-hidden(?=\s|$)/i.test(attrs)) {
-    return true
+  const parsed = parseTagAttributes(attrs)
+  // HTML hidden 属性（仅按真实属性名判定，不误伤属性值里的 "hidden" 单词）
+  if (parsed.has('hidden')) return true
+  // aria-hidden="true" 或裸写 aria-hidden（不误伤 aria-hidden="false"）
+  if (parsed.has('aria-hidden')) {
+    const ariaVal = parsed.get('aria-hidden').trim().toLowerCase()
+    if (ariaVal === '' || ariaVal === 'true') return true
   }
   // 内联样式：display: none 或 visibility: hidden / collapse
-  const style = attrValue(attrs, 'style')
+  const style = parsed.get('style')
   if (style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(style)) return true
   // 无条件隐藏的 CSS 类（sr-only、d-none，或没有响应式显示类覆盖的 hidden / invisible）
-  const className = attrValue(attrs, 'class')
+  const className = parsed.get('class')
   if (className) {
     const tokens = className.trim().split(/\s+/).filter(Boolean)
     if (tokens.includes('sr-only') || tokens.includes('d-none')) return true

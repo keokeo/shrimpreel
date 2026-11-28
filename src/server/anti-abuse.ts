@@ -186,15 +186,9 @@ export async function evaluateSignupBonus(
     return { grantBonus: false, reason: 'disposable_email', ipHash, emailHash }
   }
 
-  const aliasHit = await env.DB.prepare(
-    `SELECT 1 AS hit FROM users WHERE bonus_email_hash = ?
-     UNION ALL
-     SELECT 1 AS hit FROM deleted_accounts WHERE bonus_email_hash = ?
-     LIMIT 1`,
-  )
-    .bind(emailHash, emailHash)
-    .first<{ hit: number }>()
-  if (aliasHit || (await legacyBonusAliasExists(env.DB, email))) {
+  // 单条原子 SQL 同时检查 users.bonus_email_hash、deleted_accounts.bonus_email_hash
+  // 以及存量未回填老用户的规范化邮箱：配合 DELETE /api/account 的单 batch 事务，彻底消除两次查询间的 TOCTOU 窗口
+  if (await bonusAliasClaimed(env.DB, email, emailHash)) {
     return { grantBonus: false, reason: 'alias_claimed', ipHash, emailHash }
   }
 
@@ -236,6 +230,43 @@ export function signupIpGuardStatements(db: D1Database, ipHash: string | null, n
       .bind(MAX_SIGNUP_BONUSES_PER_IP_24H, ipHash, ipWindowStart(nowIsoStr)),
     db.prepare('DELETE FROM credit_guard'),
   ]
+}
+
+// 单条原子查询：在同一个 SQLite 快照里同时覆盖 users.bonus_email_hash、deleted_accounts.bonus_email_hash
+// 和存量未写入 bonus_email_hash 的历史领分账号（按同一规则规范化邮箱并核对 signup_bonus 流水）。
+// 与 DELETE /api/account 原子事务（匿名化 users + 写入 deleted_accounts）配合，注销前后任意时刻快照必命中其一
+export async function bonusAliasClaimed(db: D1Database, email: string, emailHash: string): Promise<boolean> {
+  const canonical = canonicalBonusEmail(email)
+  const at = canonical.lastIndexOf('@')
+  const local = at > 0 ? canonical.slice(0, at) : ''
+  const domain = at > 0 ? canonical.slice(at + 1) : ''
+  const domains = domain === 'gmail.com' ? ['gmail.com', 'googlemail.com'] : [domain]
+  const row = await db
+    .prepare(
+      `WITH legacy AS (
+         SELECT id,
+           lower(substr(email, 1, instr(email, '@') - 1)) AS l,
+           rtrim(lower(substr(email, instr(email, '@') + 1)), '.') AS d
+         FROM users
+         WHERE bonus_email_hash IS NULL AND instr(email, '@') > 1
+           AND rtrim(lower(substr(email, instr(email, '@') + 1)), '.') IN (?2, ?3)
+       )
+       SELECT (
+         EXISTS (SELECT 1 FROM users WHERE bonus_email_hash = ?1)
+         OR EXISTS (SELECT 1 FROM deleted_accounts WHERE bonus_email_hash = ?1)
+         OR (?4 != '' AND EXISTS (
+           SELECT 1 FROM legacy c
+           WHERE (CASE WHEN c.d IN ('gmail.com', 'googlemail.com')
+                    THEN replace(CASE WHEN instr(c.l, '+') > 0 THEN substr(c.l, 1, instr(c.l, '+') - 1) ELSE c.l END, '.', '')
+                    ELSE CASE WHEN instr(c.l, '+') > 0 THEN substr(c.l, 1, instr(c.l, '+') - 1) ELSE c.l END
+                  END) = ?4
+             AND EXISTS (SELECT 1 FROM credit_ledger WHERE user_id = c.id AND reason = 'signup_bonus')
+         ))
+       ) AS claimed`,
+    )
+    .bind(emailHash, domains[0] ?? '', domains[1] ?? domains[0] ?? '', local)
+    .first<{ claimed: number }>()
+  return Boolean(row?.claimed)
 }
 
 // 升级前已经领过注册赠送的老用户没有 bonus_email_hash（迁移拿不到加盐用的 SESSION_SECRET，没法回填）。

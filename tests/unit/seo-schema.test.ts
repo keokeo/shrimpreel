@@ -140,6 +140,19 @@ describe('seo-check：FAQPage 与 SSR 可见正文一致', () => {
     const mixed = `<div hidden><p>Secret</p></div><div aria-hidden="false" class="hidden md:block"><details><summary>${q}</summary><p>${a}</p></details></div>`
     expect(visibleText(mixed)).not.toContain('Secret')
     expect(findings(page([faq(one)], mixed), { path: '/', kind: 'page', origin: ORIGIN })).toEqual([])
+
+    // 属性值里包含 "hidden" / "aria-hidden" 单词（如 title="Are there any hidden fees?"）不是隐藏属性，不得误报
+    const titleWithHiddenWord = `<details title="Are there any hidden fees?" data-note='not aria-hidden="true"'><summary>${q}</summary><p>${a}</p></details>`
+    expect(visibleText(titleWithHiddenWord)).toContain(q)
+    expect(findings(page([faq(one)], titleWithHiddenWord), { path: '/', kind: 'page', origin: ORIGIN })).toEqual([])
+    // 而真正的布尔属性 <details hidden> 和 <div aria-hidden="true"> 仍会被准确拦截
+    for (const reallyHidden of [
+      `<details hidden title="visible"><summary>${q}</summary><p>${a}</p></details>`,
+      `<div aria-hidden="true"><details><summary>${q}</summary><p>${a}</p></details></div>`,
+    ]) {
+      const checks = findings(page([faq(one)], reallyHidden), { path: '/', kind: 'page', origin: ORIGIN }).map((f) => f.check)
+      expect(checks, reallyHidden).toEqual(expect.arrayContaining(['FAQPage 问题在 SSR 可见正文里找不到', 'FAQPage 答案在 SSR 可见正文里找不到']))
+    }
   })
 })
 

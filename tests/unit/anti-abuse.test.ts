@@ -334,6 +334,56 @@ describe('升级前的老用户（bonus_email_hash 为空）', () => {
     )
     expect(delRes2.status).toBe(200)
   })
+
+  it('别名去重合并为单条原子 SQL 查询：无两次查询间的 TOCTOU 窗口，注销前后任意快照都严格得 0 积分', async () => {
+    legacyUser('usr_atomic', 'Race.Old@gmail.com', true)
+    const token = 'atomic-session-token'
+    const future = new Date(Date.now() + 86400_000).toISOString()
+    ctx.sqlite
+      .prepare(`INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, 'usr_atomic', ?, ?)`)
+      .run(await sha256Hex(token), future, NOW)
+
+    // 记录 evaluateSignupBonus 期间实际执行的 D1 SQL 语句数，确认 users + deleted_accounts + 存量归一化查重只发 1 条 SQL
+    const executedSql: string[] = []
+    const realPrepare = ctx.env.DB.prepare.bind(ctx.env.DB)
+    const countingDb = {
+      ...ctx.env.DB,
+      prepare: (sql: string) => {
+        executedSql.push(sql)
+        return realPrepare(sql)
+      },
+    } as unknown as D1Database
+
+    // 1) 注销前：单条查询命中存量 users，拒绝发分（只执行 1 条 SQL，中间不可能插入注销）
+    const before = await evaluateSignupBonus({ ...ctx.env, DB: countingDb }, 'raceold+alias@gmail.com', null, NOW)
+    expect(before).toMatchObject({ grantBonus: false, reason: 'alias_claimed' })
+    expect(executedSql).toHaveLength(1)
+    expect(executedSql[0]).toContain('users')
+    expect(executedSql[0]).toContain('deleted_accounts')
+
+    // 2) 走真实 DELETE /api/account（同 batch 内原子匿名化 users 并写入 deleted_accounts.bonus_email_hash）
+    const appEnv = {
+      ...ctx.env,
+      APP_ENV: 'development',
+      SITE_URL: 'http://localhost',
+      MEDIA: { list: async () => ({ objects: [], truncated: false }), delete: async () => {} },
+    } as unknown as Env
+    const delRes = await app.fetch(
+      new Request('http://localhost/api/account', {
+        method: 'DELETE',
+        headers: { origin: 'http://localhost', cookie: `sid=${token}` },
+      }),
+      appEnv,
+    )
+    expect(delRes.status).toBe(200)
+
+    // 3) 注销后：同一条原子查询命中 deleted_accounts，重新用别名注册严格得 0 积分
+    executedSql.length = 0
+    const after = await evaluateSignupBonus({ ...ctx.env, DB: countingDb }, 'r.a.c.e.old+2@googlemail.com', null, NOW)
+    expect(after).toMatchObject({ grantBonus: false, reason: 'alias_claimed' })
+    expect(executedSql).toHaveLength(1)
+    expect(credits((await upsertUser(ctx.env, profile('r.a.c.e.old+2@googlemail.com', null))).id)).toBe(0)
+  })
 })
 
 describe('第 4 层：付费用户识别', () => {

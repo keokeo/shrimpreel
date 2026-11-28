@@ -192,4 +192,101 @@ describe('submitWaffoMerchantRefund', () => {
     expect(thirdAccepted.ticketId).toBe('TKT_3')
     expect(new Set([calls[1]!.headers.get('x-idempotency-key'), calls[2]!.headers.get('x-idempotency-key'), calls[3]!.headers.get('x-idempotency-key')]).size).toBe(3)
   })
+
+  it('同订单多笔退款尝试时：按 refundTicketMerchantExternalId 精确关闭对应尝试，绝不误伤另一笔尝试且同金额新重试换新 attemptKey', async () => {
+    const sqlite = new DatabaseSync(':memory:')
+    sqlite.exec('PRAGMA foreign_keys = ON')
+    migrate(sqlite)
+    const now = '2026-11-28T08:00:00.000Z'
+    sqlite.prepare(`INSERT INTO users (id, email, credits, status, created_at) VALUES ('usr_1', 'u@example.com', 10, 'active', ?)`).run(now)
+    sqlite
+      .prepare(
+        `INSERT INTO orders (id, user_id, provider, package_id, credits, amount_cents, currency, status, provider_payment_id, paid_amount_cents, paid_currency, paid_at, created_at, updated_at)
+         VALUES ('ord_multi', 'usr_1', 'waffo', 'starter', 10, 990, 'USD', 'paid', 'PAY_MULTI', 990, 'USD', ?, ?, ?)`,
+      )
+      .run(now, now, now)
+    const db = d1Shim(sqlite) as unknown as D1Database
+    const { privateKey } = keyPair('pkcs8')
+    const env = { DB: db, KV: kvShim(), WAFFO_MERCHANT_ID: MERCHANT, WAFFO_PRIVATE_KEY: privateKey } as unknown as Env
+    const provider = createWaffoProvider(env)
+    const order = { id: 'ord_multi', package_id: 'starter' }
+
+    const calls: Call[] = []
+    let seq = 0
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers), body: String(init.body) })
+      seq += 1
+      return new Response(JSON.stringify({ data: { ticket: { id: `TKT_${seq}`, status: 'pending' } } }), { status: 200 })
+    })
+
+    // 同一订单先后创建两笔不同金额的退款尝试：$3.30（先）与 $5.00（后）
+    const first330 = await requestProviderRefund(db, order, provider, {
+      providerPaymentId: 'PAY_MULTI',
+      amountCents: 330,
+      fullAmount: false,
+      currency: 'USD',
+      reason: 'partial 3.30',
+    })
+    const pending500 = await requestProviderRefund(db, order, provider, {
+      providerPaymentId: 'PAY_MULTI',
+      amountCents: 500,
+      fullAmount: false,
+      currency: 'USD',
+      reason: 'partial 5.00',
+    })
+    expect(JSON.parse(calls[0]!.body).refundTicketMerchantExternalId).toBe(first330.attemptKey)
+    expect(JSON.parse(calls[1]!.body).refundTicketMerchantExternalId).toBe(pending500.attemptKey)
+
+    // Waffo 针对 $3.30 发送 refund.failed，只带 refundTicketMerchantExternalId（不带 ticketId）
+    const failEvent = normalizeWaffoEvent({
+      eventId: 'evt_fail_330',
+      eventType: 'refund.failed',
+      data: {
+        paymentId: 'PAY_MULTI',
+        refundTicketMerchantExternalId: first330.attemptKey,
+        failureReason: 'bank rejected',
+      },
+    })
+    expect(failEvent).toMatchObject({ kind: 'refund_failed', attemptKey: first330.attemptKey, ticketId: null, status: 'failed' })
+    expect(await processPaymentEvent(env, 'waffo', failEvent, '{}')).toMatchObject({ status: 'processed', orderId: 'ord_multi' })
+
+    // 精确关闭了 $3.30 的尝试；晚建的 $5.00 尝试必须仍为 pending，没有被误关
+    const statusOf = (id: string) => (sqlite.prepare('SELECT status FROM refund_attempts WHERE id = ?').get(id) as { status: string }).status
+    expect(statusOf(first330.attemptId)).toBe('failed')
+    expect(statusOf(pending500.attemptId)).toBe('pending')
+
+    // 再发起同金额 $3.30 退款尝试：必须生成全新的 attemptKey 与新幂等键，不复用已失败的旧工单键
+    const retry330 = await requestProviderRefund(db, order, provider, {
+      providerPaymentId: 'PAY_MULTI',
+      amountCents: 330,
+      fullAmount: false,
+      currency: 'USD',
+      reason: 'retry 3.30',
+    })
+    expect(retry330.attemptId).not.toBe(first330.attemptId)
+    expect(retry330.attemptKey).not.toBe(first330.attemptKey)
+    expect(calls[2]!.headers.get('x-idempotency-key')).not.toBe(calls[0]!.headers.get('x-idempotency-key'))
+    expect(JSON.parse(calls[2]!.body).refundTicketMerchantExternalId).toBe(retry330.attemptKey)
+
+    // 重复/迟到的旧 $3.30 失败回调（带着已关闭的 first330.attemptKey）绝不会误关新 $3.30 或 $5.00 尝试
+    const lateDup = normalizeWaffoEvent({
+      eventId: 'evt_fail_330_late',
+      eventType: 'refund.failed',
+      data: { paymentId: 'PAY_MULTI', refundTicketMerchantExternalId: first330.attemptKey, failureReason: 'late duplicate' },
+    })
+    await processPaymentEvent(env, 'waffo', lateDup, '{}')
+    expect(statusOf(retry330.attemptId)).toBe('pending')
+    expect(statusOf(pending500.attemptId)).toBe('pending')
+
+    // 重试仍在进行中的 $5.00 尝试时，继续复用原来的 pending500.attemptKey 与幂等键
+    const retry500 = await requestProviderRefund(db, order, provider, {
+      providerPaymentId: 'PAY_MULTI',
+      amountCents: 500,
+      fullAmount: false,
+      currency: 'USD',
+      reason: 'retry 5.00',
+    })
+    expect(retry500.attemptKey).toBe(pending500.attemptKey)
+    expect(calls[3]!.headers.get('x-idempotency-key')).toBe(calls[1]!.headers.get('x-idempotency-key'))
+  })
 })
