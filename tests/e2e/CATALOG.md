@@ -349,7 +349,7 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 
 这些逻辑依赖外部服务或需要穷举边界，放在 `tests/unit`：
 
-- 支付商对接：Waffo、Dodo、Stripe 的验签（篡改、重放、时间窗、test/live 不符、密钥轮换）、事件映射和查单（`waffo.test.ts`、`dodo.test.ts`、`stripe.test.ts`）。Waffo 走官方 SDK：PKCS#1/PKCS#8 私钥签名可验证、写请求带幂等键、SDK 错误不泄漏请求数据；商户退款适配的签名、金额换算、外部单号、分钟内幂等键不变、409 透传（`waffo-refund.test.ts`）。Stripe 另测验签后按固定 API 版本重取对象、折扣与少付、订阅首付以 `invoice.paid` 为准、退款按 `re_` 幂等。
+- 支付商对接：Waffo、Dodo、Stripe 的验签（篡改、重放、时间窗、test/live 不符、密钥轮换）、事件映射和查单（`waffo.test.ts`、`dodo.test.ts`、`stripe.test.ts`）。Waffo 走官方 SDK：PKCS#1/PKCS#8 私钥签名可验证、写请求带幂等键、SDK 错误不泄漏请求数据；商户退款适配的签名、金额换算、外部单号、由订单/支付/金额推出且跨时间不变的幂等键、20 秒超时转 504、409 透传（`waffo-refund.test.ts`）；webhook 事件列表始终含订阅续费与状态事件，暂停售卖新订阅后已有订阅续费照常入账（`waffo-events.test.ts`）。Stripe 另测验签后按固定 API 版本重取对象、折扣与少付、订阅首付以 `invoice.paid` 为准、退款按 `re_` 幂等。
 - 退款规则：比例与四舍五入、按币种换算、退款单号格式、各支付商的退款期限、金额与商品核对（`refunds.test.ts`）。
 - 积分账务：先到期先扣、余额不足整体回滚、明细原路退回、Cron 作废幂等、退款先扣该订单的批次、迁移前的旧余额与旧任务，每步核对流水之和 = 缓存余额 = 批次剩余之和（`credits.test.ts`，在 `node:sqlite` 上执行全部迁移）。
 - 支付争议：Stripe（`charge.dispute.created` / `closed`、`radar.early_fraud_warning.created`，payment_intent 为空时经 Charge 补上）和 Dodo（`dispute.*`）的事件映射；opened 回收 / 重复不重复回收、被花掉的积分扣到 0、开启期间退款不二次回收、won / closed 补回、部分退款后胜诉不补、lost 不二次回收、事件乱序、争议先于付款抛错重试、欺诈预警在开关关闭时只通知不退款、开启时触发全额退款及其失败分支；管理员提醒邮件渲染（`disputes.test.ts`，每步核对余额 = 批次剩余之和 = 流水之和）。
@@ -362,14 +362,14 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - 发信重试：临时错误退避、永久错误不重试，邮件头注入（`email.test.ts`）。
 - 生产开关：生产和预发拒绝 mock（`providers.test.ts`）、弱 `SESSION_SECRET`（`security.test.ts`）、上线配置与 doctor（`config-health.test.ts`）、预发配置与 robots（`staging.test.ts`）。
 - 登录：Google 授权码流程的 PKCE 与 nonce、One Tap 的 nonce（`google.test.ts`）；账号以 Google `sub` 为准、注销过的邮箱重新注册不发赠送（`auth.test.ts`）。
-- 注册赠送防刷：一次性邮箱 0 赠送、`+tag` / Gmail 点号别名只领一次（并发撞唯一索引时降级为不送分建号）、同一 IPv4 / IPv6 /64 每 24 小时上限（D1 + KV，窗口滚出后恢复）、没有 IP 时只做邮箱两层、赠送为 0 时不写哈希、付费用户识别（`anti-abuse.test.ts`）。
+- 注册赠送防刷：一次性邮箱 0 赠送、`+tag` / Gmail 点号别名只领一次（并发撞唯一索引时降级为不送分建号）、升级前领过赠送的老用户（没有哈希）换别名也领不到、同一 IPv4 / IPv6 /64 每 24 小时上限（D1 + KV，窗口滚出后恢复；并发越过先读判定时由同一 batch 里的 `credit_guard` 复核回滚）、KV 读写报错与判定本身出错都不阻断登录、没有 IP 时只做邮箱两层、赠送为 0 时不写哈希、付费用户识别（`anti-abuse.test.ts`）。
 - Cron 错峰：唯一 `*/5` 按分钟分三档、重任务互不同档、一小时内覆盖全部任务、`D1_BACKUP_MODE=time-travel` 不导出、两份 wrangler 配置的队列每批一条（`cron.test.ts`）。
 - 营销页预渲染：模板化与回填逐字节一致、只对无查询串的 GET/HEAD 生效、缺文件回到 SSR；Worker 入口的 nonce、地区同意、安全头、PVUV 爬虫上报、staging noindex、www/http 一步 301 且不带 noindex、`/__prerender/*` 对外 404（`prerender.test.ts`）。发布构建的端到端核对由 `npm run build:release` 自带的 verify 步骤完成。
 - 定价页 Schema 与 seo-check：`WebPage → Service → OfferCatalog → Offer`、省略 `eligibleQuantity`、只有 WebPage 带 `inLanguage`；seo-check 对 Product、availability、完全限定键、价格不符、FAQPage 与可见正文不一致报错；响应级 noindex 规则与正式域名规范化（`seo-schema.test.ts`）。
 - 成片 AI 标记与输出审核：XMP box 的大小、UUID 与可解析性，`size=0` 的末尾 box 跳过并 warn，二次调用不重复追加，读取后对象被覆盖时放弃追加；抽帧时间点、逐帧审核、任一帧拒绝即停、审核服务 503 向上抛（队列重试）、`MODERATION_PROVIDER=none` 跳过、缺绑定或抽帧失败不放行；轮询到成片后拒绝则删成片并退积分、通过则追加 XMP（`xmp.test.ts`、`output-review.test.ts`；上线检查规则在 `config-health.test.ts`）。
 - 成片下载：服务商返回的成片超过大小上限时不写 R2，没有 Content-Length 时边读边计数（`output-download.test.ts`）。
 - 运维：D1 导出的 SQL 转义与备份文件命名（`backup.test.ts`）；付款即时通知按 webhook 地址识别 Telegram、飞书、Discord，报错里不带地址（`chat-notify.test.ts`）。
-- 手机传图的中转清理：只删上传超过 1 小时的 `handoff/` 对象，分页列出（`handoff.test.ts`）。
+- 手机传图的中转对象：照片上传超过 10 分钟没被取走时 `/take` 立即 410 并删除（不等 Cron）；只删上传超过 20 分钟的 `handoff/` 对象，分页列出（`handoff.test.ts`）；Cron 每个 5 分钟档都清理（`maintenance-sweep.test.ts`）。
 - 其他：告警阈值与时间桶（`alerts.test.ts`）、归因解析与 CSV 公式注入（`attribution.test.ts`）、归因 Cookie 在同意后才写入、拒绝时删除（`attribution-consent.test.ts`）、GA4 同意与撤回（`consent.test.ts`）、错误与 CSP 报告的脱敏（`client-error.test.ts`、`csp.test.ts`）。
 
 ## 未覆盖

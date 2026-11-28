@@ -176,6 +176,101 @@ describe('upsertUser 接入：只影响送不送分，不拦注册', () => {
   })
 })
 
+describe('并发与故障降级', () => {
+  let ctx: ReturnType<typeof setup>
+  beforeEach(() => {
+    ctx = setup()
+  })
+  const credits = (id: string) => (ctx.sqlite.prepare('SELECT credits FROM users WHERE id = ?').get(id) as { credits: number }).credits
+
+  it('并发注册都通过了先读判定时，事务内的 credit_guard 复核让超出上限的那个降级为不送分（D1 原子兜底）', async () => {
+    const ip = '198.51.100.77'
+    for (let i = 0; i < MAX_SIGNUP_BONUSES_PER_IP_24H - 1; i++) await upsertUser(ctx.env, profile(`race-ip-${i}@example.com`, ip))
+    // 模拟并发：先读判定之后、写入之前，另一个同网段注册抢先领到了最后一个名额
+    const ipHash = (await signupIpHash(ctx.env, ip))!
+    const realPrepare = ctx.env.DB.prepare.bind(ctx.env.DB)
+    let injected = false
+    ;(ctx.env.DB as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
+      if (!injected && sql.startsWith('INSERT INTO users')) {
+        injected = true
+        ctx.sqlite
+          .prepare(`INSERT INTO users (id, email, credits, status, created_at, signup_ip_hash, bonus_email_hash) VALUES ('usr_racer', 'racer@example.com', 0, 'active', ?, ?, 'racer-hash')`)
+          .run(new Date().toISOString(), ipHash)
+      }
+      return realPrepare(sql)
+    }
+    // KV 里没有记录（模拟另一个请求的 KV 写入还没到），只能靠事务守卫
+    ctx.kv.store.clear()
+    ctx.kv.store.set('settings:v1', JSON.stringify({ signupBonusCredits: 5 }))
+    const late = await upsertUser(ctx.env, profile('race-ip-late@example.com', ip))
+    expect(credits(late.id)).toBe(0)
+    const winners = ctx.sqlite.prepare('SELECT COUNT(*) AS n FROM users WHERE signup_ip_hash = ? AND bonus_email_hash IS NOT NULL').get(ipHash) as { n: number }
+    expect(winners.n).toBe(MAX_SIGNUP_BONUSES_PER_IP_24H)
+    expect(ctx.sqlite.prepare('SELECT COUNT(*) AS n FROM credit_guard').get()).toEqual({ n: 0 })
+  })
+
+  it('KV 读写都抛错时登录照常成功：读失败回退 D1 计数，写失败只记日志', async () => {
+    const kv = ctx.env.KV as unknown as { get: (key: string, options?: unknown) => Promise<unknown>; put: (key: string, value: string) => Promise<void> }
+    const realGet = kv.get.bind(kv)
+    kv.get = async (key: string, options?: unknown) => {
+      if (key.startsWith('signup-ip:')) throw new Error('KV GET failed: 429 Too Many Requests')
+      return realGet(key, options)
+    }
+    kv.put = async () => {
+      throw new Error('KV PUT failed')
+    }
+    const ip = '198.51.100.88'
+    const results: number[] = []
+    for (let i = 0; i < MAX_SIGNUP_BONUSES_PER_IP_24H + 1; i++) results.push(credits((await upsertUser(ctx.env, profile(`kv-down-${i}@example.com`, ip))).id))
+    // KV 不可用时仍按 D1 计数执行上限
+    expect(results).toEqual([...Array(MAX_SIGNUP_BONUSES_PER_IP_24H).fill(5), 0])
+  })
+
+  it('防刷判定本身抛错时安全跳过赠送，不阻断注册', async () => {
+    const realPrepare = ctx.env.DB.prepare.bind(ctx.env.DB)
+    ;(ctx.env.DB as unknown as { prepare: (sql: string) => unknown }).prepare = (sql: string) => {
+      if (sql.includes('bonus_email_hash = ?')) throw new Error('D1_ERROR: transient')
+      return realPrepare(sql)
+    }
+    const user = await upsertUser(ctx.env, profile('d1-flaky@example.com', '198.51.100.99'))
+    expect(credits(user.id)).toBe(0)
+  })
+})
+
+describe('升级前的老用户（bonus_email_hash 为空）', () => {
+  let ctx: ReturnType<typeof setup>
+  beforeEach(() => {
+    ctx = setup()
+  })
+  // 模拟迁移前注册并领过赠送的账户：只有明文邮箱和 signup_bonus 流水，没有 bonus_email_hash
+  function legacyUser(id: string, email: string, gotBonus: boolean) {
+    ctx.sqlite.prepare(`INSERT INTO users (id, email, credits, status, created_at) VALUES (?, ?, 0, 'active', '2026-01-01T00:00:00.000Z')`).run(id, email)
+    if (gotBonus) {
+      ctx.sqlite
+        .prepare(`INSERT INTO credit_ledger (id, user_id, delta, reason, ref_id, idempotency_key, created_at) VALUES (?, ?, 5, 'signup_bonus', NULL, ?, '2026-01-01T00:00:00.000Z')`)
+        .run(`led_${id}`, id, `signup:${id}`)
+    }
+  }
+  const credits = (id: string) => (ctx.sqlite.prepare('SELECT credits FROM users WHERE id = ?').get(id) as { credits: number }).credits
+
+  it('老用户换 +tag、Gmail 点号或 googlemail 别名领不到第二次赠送', async () => {
+    legacyUser('usr_old_gmail', 'Old.Timer@gmail.com', true)
+    legacyUser('usr_old_corp', 'founder+news@corp.example', true)
+    for (const alias of ['oldtimer+2@gmail.com', 'o.l.d.timer@googlemail.com', 'OLDTIMER@GMAIL.COM.']) {
+      expect(credits((await upsertUser(ctx.env, profile(alias, null))).id), alias).toBe(0)
+    }
+    expect(credits((await upsertUser(ctx.env, profile('founder+promo@corp.example', null))).id)).toBe(0)
+  })
+
+  it('没领过赠送的老用户、非 Gmail 域名的点号差异、其他域名同名都不算别名', async () => {
+    legacyUser('usr_old_nobonus', 'nobonus@gmail.com', false)
+    legacyUser('usr_old_dots', 'first.last@corp.example', true)
+    expect(credits((await upsertUser(ctx.env, profile('no.bonus+x@gmail.com', null))).id)).toBe(5)
+    expect(credits((await upsertUser(ctx.env, profile('firstlast@corp.example', null))).id)).toBe(5)
+    expect(credits((await upsertUser(ctx.env, profile('first.last@other.example', null))).id)).toBe(5)
+  })
+})
+
 describe('第 4 层：付费用户识别', () => {
   it('只有存在 paid 订单才算付费用户；pending、refunded 不算', async () => {
     const { env, sqlite } = setup()

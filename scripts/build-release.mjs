@@ -32,7 +32,18 @@ export function freePort() {
   })
 }
 
+// 两个页面映射到同一个模板文件会互相覆盖（例如 /index 与首页），构建前先拦下
+export function assertDistinctAssetPaths(paths = PRERENDER_PATHS) {
+  const seen = new Map()
+  for (const path of paths) {
+    const file = prerenderAssetPath(path)
+    if (seen.has(file)) throw new Error(`prerender: ${seen.get(file)} 与 ${path} 映射到同一个模板 ${file}`)
+    seen.set(file, path)
+  }
+}
+
 export async function prerender(outDir, { log = console.log } = {}) {
+  assertDistinctAssetPaths()
   const worker = await startLocalWorker({ outDir, port: await freePort() })
   const written = []
   try {
@@ -66,7 +77,9 @@ export async function verifyPrerender(outDir, { log = console.log } = {}) {
       const html = await res.text()
       const nonce = (res.headers.get('content-security-policy') ?? res.headers.get('content-security-policy-report-only'))?.match(/'nonce-([^']+)'/)?.[1]
       if (res.status !== 200 || res.headers.get(PRERENDER_HEADER) !== '1') throw new Error(`verify ${path}: 未走预渲染（HTTP ${res.status}）`)
-      if (!nonce || !html.includes(`nonce="${nonce}"`) || html.includes(NONCE_PLACEHOLDER) || html.includes(CONSENT_PLACEHOLDER) || html.includes('__SR_')) {
+      // 只看属性位上有没有残留占位符：正文里出现同名字面文本是合法内容
+      const leftover = html.includes(`nonce="${NONCE_PLACEHOLDER}"`) || html.includes(`content="${NONCE_PLACEHOLDER}"`) || html.includes(`data-consent-default="${CONSENT_PLACEHOLDER}"`)
+      if (!nonce || !html.includes(`nonce="${nonce}"`) || leftover) {
         throw new Error(`verify ${path}: nonce 或同意占位符未正确填入`)
       }
       if (hasConsent(path) && !html.includes('data-consent-default="denied"')) {
@@ -85,10 +98,10 @@ export async function verifyPrerender(outDir, { log = console.log } = {}) {
         throw new Error(`verify ${livePath}: 应保留运行时 SSR（HTTP ${ssrRes.status}）`)
       }
     }
-    const blocked = await fetch(`${worker.base}/__prerender/index.html`, { redirect: 'manual' })
+    const blocked = await fetch(`${worker.base}${prerenderAssetPath('/')}`, { redirect: 'manual' })
     await blocked.arrayBuffer()
     if (blocked.status !== 404 || !blocked.headers.get('x-robots-tag')?.includes('noindex')) {
-      throw new Error(`verify /__prerender/index.html: 内部模板路径未拦截（HTTP ${blocked.status}）`)
+      throw new Error(`verify ${prerenderAssetPath('/')}: 内部模板路径未拦截（HTTP ${blocked.status}）`)
     }
   } finally {
     await worker.stop()

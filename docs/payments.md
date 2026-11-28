@@ -179,6 +179,6 @@ SANDBOX_PROVIDER=stripe E2E_PORT=3200 npm run test:sandbox
 
 结账会话、买家 token、GraphQL 查单、订阅取消、客户门户及原始请求体验签使用 `@waffo/pancake-ts`（版本见 `package.json`，只在服务端导入，运行环境沿用 `nodejs_compat`）。写请求显式传幂等键（结账按订单号 + 分钟窗口推出，重试时不变），API 请求 20 秒超时、不自动重试，SDK 错误统一转成不含请求数据的 `payment_provider_error`（409 转 `payment_provider_conflict`），不回显凭据。配置 `WAFFO_STORE_ID` 时，签名有效但来自同一商户其他店铺的回调返回 200 `ignored`，不入账。HTTP 返回码和数据库幂等仍遵守上面的“webhook 返回码”，入账完成后才返回 200。
 
-SDK 还没有商户退款资源，所以商户退款保留原有的签名请求（`src/server/payments/waffo-refund.ts`，`refund-ticket/create-ticket`，外部单号 `<订单号>:<金额>`），不改用买家退款申请，避免改变审批语义。`scripts/waffo-setup.mjs` 也用 SDK，按当前 `site.packages` 和 `sellingPlans` 建商品，金额经 `minorToDisplay` 按币种换算，幂等键由店铺、套餐和请求体推出，重复运行不会重复建商品；关闭订阅时不建订阅商品、不注册订阅事件。
+SDK 还没有商户退款资源，所以商户退款保留原有的签名请求（`src/server/payments/waffo-refund.ts`，`refund-ticket/create-ticket`，外部单号 `<订单号>:<金额>`），不改用买家退款申请，避免改变审批语义。退款请求 20 秒超时（超时返回 504 `payment_provider_timeout`），幂等键只由订单、支付号和金额推出、不带时间窗口，超时后重试命中同一张退款单。webhook 事件始终包含订阅续费和状态事件（`src/server/payments/waffo-events.ts`），暂停售卖新订阅时已有订阅的续费照常入账。`scripts/waffo-setup.mjs` 也用 SDK，按当前 `site.packages` 和 `sellingPlans` 建商品，金额经 `minorToDisplay` 按币种换算，幂等键由店铺、套餐和请求体推出，重复运行不会重复建商品；关闭订阅时不建订阅商品、不注册订阅事件。
 
 本地测试凭据放在被忽略的 `.dev.vars`：`WAFFO_MERCHANT_ID`、`WAFFO_PRIVATE_KEY`、`WAFFO_ENVIRONMENT=test`、`WAFFO_STORE_ID`、`WAFFO_PRODUCTS`，不要把测试 Key 用于生产。`npm run dev:waffo` 读取 `.dev.vars` 中本地 `SITE_URL` 的端口（没配时 `http://127.0.0.1:3000`，只接受 127.0.0.1 / localhost）启动 dev server 并切到 Waffo，付款后回跳到同一个端口；日常 `npm run dev` 仍用 mock，不改 `.dev.vars`。

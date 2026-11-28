@@ -12,20 +12,12 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { WaffoPancake } from '@waffo/pancake-ts'
 import { minorToDisplay } from '../src/server/payments/amount.ts'
+import { WAFFO_WEBHOOK_EVENTS } from '../src/server/payments/waffo-events.ts'
 import { sellingPlans, site } from '../src/config/site.ts'
 
-// 与 normalizeWaffoEvent 处理的事件一致；开了订阅时加上订阅事件 https://docs.waffo.ai/api-reference/webhooks
-const SUBSCRIPTION_EVENTS = [
-  'subscription.activated',
-  'subscription.payment_succeeded',
-  'subscription.renewed',
-  'subscription.recovered',
-  'subscription.canceling',
-  'subscription.uncanceled',
-  'subscription.canceled',
-  'subscription.past_due',
-]
-const WEBHOOK_EVENTS = ['order.completed', 'refund.succeeded', 'refund.failed', ...(sellingPlans.length ? SUBSCRIPTION_EVENTS : [])]
+// 事件列表与 normalizeWaffoEvent 一致，订阅生命周期事件始终注册：暂停售卖新订阅（subscriptionsEnabled=false）时
+// 已有订阅仍会续费，更新 webhook 不能把续费、状态事件丢掉，否则续费扣款后漏发积分（见 src/server/payments/waffo-events.ts）
+const WEBHOOK_EVENTS = WAFFO_WEBHOOK_EVENTS
 
 const args = parseArgs(process.argv.slice(2))
 const devVarsPath = new URL('../.dev.vars', import.meta.url)
@@ -70,6 +62,7 @@ for (const item of plan) {
 }
 if (args.webhook) console.log(`  webhook ${args['webhook-id'] ? `update ${args['webhook-id']} →` : 'add'} ${args.webhook} events=${WEBHOOK_EVENTS.join(',')} testMode=${environment !== 'prod'}`)
 if (!args.apply) {
+  console.log(`webhook 事件（--webhook 时注册，订阅事件始终包含）：${WEBHOOK_EVENTS.join(', ')}`)
   console.log('dry run：加 --apply 执行')
   process.exit(0)
 }

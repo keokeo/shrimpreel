@@ -122,6 +122,19 @@ function checkJsonLdNode(node, ctx, report) {
       if (value !== ctx.expectedLang) report('error', 'JSON-LD inLanguage 与页面语言不符', `${String(value)} ≠ ${ctx.expectedLang}`)
     }
     if (ctx.kind === 'pricing' && PRICING_FORBIDDEN_KEYS.has(key)) report('error', `定价页 JSON-LD 不允许包含 ${key}`, `${types.join(',')} (${rawKey})`)
+    // 指向本站的地址（url、@id、item、mainEntityOfPage）必须是正式域名：漏写 SITE_URL 或用了预发地址时会把实体指到别处
+    if (['url', '@id', 'item', 'mainEntityOfPage'].includes(key) && typeof value === 'string' && /^https?:\/\//i.test(value)) {
+      const host = (() => {
+        try {
+          return new URL(value).hostname
+        } catch {
+          return ''
+        }
+      })()
+      if (/(^|\.)localhost$|^127\.|\.workers\.dev$/i.test(host) || ((host === site.domain || host === `www.${site.domain}`) && !value.startsWith(`${ctx.origin}/`) && value !== ctx.origin)) {
+        report('error', 'JSON-LD 的站内地址不在正式 origin 下', `${rawKey}: ${value}`)
+      }
+    }
     checkJsonLdNode(value, ctx, report)
   }
 }
@@ -292,6 +305,7 @@ export async function runSeoCheck({ base = 'http://127.0.0.1:3000', production =
 
   // 3. 逐页检查 SSR 输出（不执行 JS，等同搜索引擎首次抓取看到的 HTML）
   const seenDescriptions = new Map()
+  const seenTitles = new Map()
   for (const path of paths) {
     const report = add(path)
     const { response, text: html } = await fetchText(`${base}${path}`)
@@ -319,7 +333,13 @@ export async function runSeoCheck({ base = 'http://127.0.0.1:3000', production =
 
     pages.push({ path, kind, title, titleWidth: displayWidth(title), descriptionWidth: displayWidth(description), h1: h1s, h2: h2s, canonical: canonical[0] ?? null, hreflang: hreflangs, jsonLd: types })
 
-    if (!/<html[^>]*\slang="[^"]+"/i.test(html)) report('error', '<html> 缺少 lang')
+    const htmlLang = html.match(/<html\b[^>]*\slang="([^"]+)"/i)?.[1]
+    if (!htmlLang) report('error', '<html> 缺少 lang')
+    else if (htmlLang !== LOCALE_META[locale].tag) report('error', '<html lang> 与页面语言不符', `${htmlLang} ≠ ${LOCALE_META[locale].tag}`)
+    if (title) {
+      if (seenTitles.has(title)) report('warn', '<title> 与其他页面重复', `${seenTitles.get(title)} → ${title}`)
+      else seenTitles.set(title, path)
+    }
     if (!title) report('error', '缺少 <title>')
     else if (displayWidth(title) > TITLE_MAX) report('warn', `标题过长（>${TITLE_MAX}），搜索结果会被截断`, `${displayWidth(title)}: ${title}`)
     else if (displayWidth(title) < TITLE_MIN) report('warn', '标题过短', title)
@@ -363,7 +383,14 @@ export async function runSeoCheck({ base = 'http://127.0.0.1:3000', production =
     }
     const ogUrl = metaContent(html, 'property', 'og:url')
     if (ogUrl && canonical[0] && ogUrl !== canonical[0]) report('error', 'og:url 与 canonical 不一致', `${ogUrl} ≠ ${canonical[0]}`)
-    if (/noindex/i.test(robots)) report('error', '公开页面带 noindex', robots)
+    // noindex 有三处来源：meta robots、meta googlebot（none 等同 noindex,nofollow）和响应头 X-Robots-Tag
+    const googlebot = metaContent(html, 'name', 'googlebot') ?? ''
+    for (const [source, value] of [['meta robots', robots], ['meta googlebot', googlebot]]) {
+      if (/\b(noindex|none)\b/i.test(value)) report('error', `公开页面带 noindex（${source}）`, value)
+    }
+    const xRobots = response.headers.get('x-robots-tag') ?? ''
+    // 非正式环境（本地、预发）整体 noindex 是预期行为；正式站的 sitemap 页面带这个头就等于不收录
+    if (production && /\b(noindex|none)\b/i.test(xRobots)) report('error', '公开页面响应头带 X-Robots-Tag: noindex', xRobots)
     for (const type of REQUIRED_JSONLD[kind] ?? []) {
       if (!types.includes(type)) report('error', `缺少 JSON-LD ${type}`)
     }

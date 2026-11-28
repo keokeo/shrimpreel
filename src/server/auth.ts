@@ -1,12 +1,12 @@
 import type { Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import type { RequestAttribution } from './attribution'
-import { evaluateSignupBonus, recordSignupIpBonus } from './anti-abuse'
+import { evaluateSignupBonus, recordSignupIpBonus, signupIpGuardStatements } from './anti-abuse'
 import { ledgerStatements } from './credits'
 import { bindReferralStatement, type SignupReferral } from './referrals'
 import { getSettings } from './settings'
 import type { AppContext, UserRow } from './types'
-import { ApiError, createId, isProduction, nowIso, randomToken, sha256Hex } from './util'
+import { ApiError, createId, isCheckConstraintError, isProduction, nowIso, randomToken, sha256Hex } from './util'
 
 const SESSION_DAYS = 30
 
@@ -128,10 +128,15 @@ export async function upsertUser(env: Env, profile: SignInProfile): Promise<User
     .first<{ hit: number }>()
   const { signupBonusCredits, signupBonusValidDays } = await getSettings(env)
   // 注册赠送防刷（src/server/anti-abuse.ts）：临时邮箱、同一邮箱别名、同网段 24 小时超额的新用户照常注册，只是不送分
+  // 防刷判定本身出错（D1 短暂故障等）时安全跳过赠送：照常建号登录，不让注册因为送分逻辑失败
+  const noBonus = { grantBonus: false, ipHash: null, emailHash: null }
   const bonusCheck =
     signupBonusCredits > 0 && !returning
-      ? await evaluateSignupBonus(env, email, profile.signupIp, now)
-      : { grantBonus: false, ipHash: null, emailHash: null }
+      ? await evaluateSignupBonus(env, email, profile.signupIp, now).catch((error: unknown) => {
+          console.error('[anti-abuse] signup bonus check failed, skipping bonus', error instanceof Error ? error.message : error)
+          return noBonus
+        })
+      : noBonus
   if (signupBonusCredits > 0 && !returning && !bonusCheck.grantBonus) {
     console.warn('signup bonus withheld', { userId: id, reason: 'reason' in bonusCheck ? bonusCheck.reason : undefined })
   }
@@ -168,6 +173,8 @@ export async function upsertUser(env: Env, profile: SignInProfile): Promise<User
     if (profile.referral && !returning) statements.push(bindReferralStatement(db, id, profile.referral, now))
     if (withBonus) {
       statements.push(
+        // 同网段 24 小时上限的事务内复核：并发注册都通过了先读判定时，超出的那个在这里整体回滚
+        ...signupIpGuardStatements(db, bonusCheck.ipHash, now),
         ...ledgerStatements(db, {
           userId: id,
           delta: signupBonusCredits,
@@ -184,8 +191,9 @@ export async function upsertUser(env: Env, profile: SignInProfile): Promise<User
   try {
     await db.batch(buildStatements(grantedBonus))
   } catch (error) {
-    // 同一邮箱的别名并发注册，抢到同一个 bonus_email_hash 时后到的降级为不送分建号
-    if (!grantedBonus || !(error instanceof Error) || !/bonus_email_hash/i.test(error.message)) throw error
+    // 并发注册抢到了同一个 bonus_email_hash（唯一索引），或同网段超过上限（credit_guard 的 CHECK）：后到的降级为不送分建号
+    const raced = error instanceof Error && (/bonus_email_hash/i.test(error.message) || isCheckConstraintError(error))
+    if (!grantedBonus || !raced) throw error
     grantedBonus = false
     await db.batch(buildStatements(false))
   }

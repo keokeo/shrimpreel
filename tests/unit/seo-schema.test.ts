@@ -165,3 +165,49 @@ describe('Cloudflare Web Analytics 加载片段', () => {
     expect(() => new Function(script)).not.toThrow()
   })
 })
+
+describe('seo-check 盲区补齐', () => {
+  it('JSON-LD 的站内地址指向 localhost、workers.dev 或正式域的非规范 origin（http、www）时报 error', () => {
+    for (const bad of ['http://localhost:3000/pricing', 'https://x.example.workers.dev/', `http://${site.domain}/`, `https://www.${site.domain}/pricing`]) {
+      const data = { '@context': 'https://schema.org', '@type': 'WebSite', url: bad, name: site.brandName }
+      const checks = findings(page([data]), { path: '/guides', kind: 'guides', origin: ORIGIN }).map((f) => f.check)
+      expect(checks, bad).toContain('JSON-LD 的站内地址不在正式 origin 下')
+    }
+    const ok = { '@context': 'https://schema.org', '@type': 'WebSite', url: `${ORIGIN}/`, '@id': `${ORIGIN}/#website`, sameAs: ['https://x.com/brand'] }
+    expect(findings(page([ok]), { path: '/guides', kind: 'guides', origin: ORIGIN }).map((f) => f.check)).not.toContain('JSON-LD 的站内地址不在正式 origin 下')
+  })
+
+  it('runSeoCheck 读到 X-Robots-Tag noindex（正式站）、meta googlebot none、<html lang> 与语言不符、重复标题时都报出来', async () => {
+    const { createServer } = await import('node:http')
+    const { runSeoCheck } = await import('../../scripts/seo-check.mjs')
+    const pageHtml = (path: string, lang: string) =>
+      `<!doctype html><html lang="${lang}"><head><title>Same Title For Every Page Here</title><meta name="description" content="${'d'.repeat(90)} ${path}"/>` +
+      `<meta name="googlebot" content="none"/><link rel="canonical" href="${ORIGIN}${path === '/' ? '' : path}"/></head><body><h1>x</h1></body></html>`
+    const server = createServer((req, res) => {
+      const url = req.url ?? '/'
+      if (url === '/sitemap.xml') {
+        res.writeHead(200, { 'Content-Type': 'application/xml' })
+        return res.end(`<urlset><url><loc>${ORIGIN}/</loc><lastmod>2026-01-01</lastmod></url><url><loc>${ORIGIN}/zh</loc><lastmod>2026-01-01</lastmod></url></urlset>`)
+      }
+      if (url === '/' || url === '/zh') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'X-Robots-Tag': 'noindex' })
+        return res.end(pageHtml(url, 'en'))
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain' })
+      res.end('nope')
+    })
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+    const { port } = server.address() as { port: number }
+    try {
+      const result = await runSeoCheck({ base: `http://127.0.0.1:${port}`, production: true })
+      const at = (where: string) => result.findings.filter((f) => f.where === where).map((f) => `${f.level}:${f.check}`)
+      expect(at('/')).toEqual(expect.arrayContaining(['error:公开页面响应头带 X-Robots-Tag: noindex', 'error:公开页面带 noindex（meta googlebot）']))
+      expect(at('/zh')).toEqual(expect.arrayContaining(['error:<html lang> 与页面语言不符', 'warn:<title> 与其他页面重复']))
+      // 非生产模式下整体 noindex 头是预期行为（robots.txt 那条站点级提示已经说明），不逐页报告
+      const dev = await runSeoCheck({ base: `http://127.0.0.1:${port}`, production: false })
+      expect(dev.findings.filter((f) => f.check === '公开页面响应头带 X-Robots-Tag: noindex')).toEqual([])
+    } finally {
+      await new Promise((done) => server.close(done))
+    }
+  })
+})

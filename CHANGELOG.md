@@ -20,7 +20,9 @@ Upgrading a site:
 - Merge upstream, `npm install`, then `npm run db:migrate:remote` (new migration `0020_anti_abuse.sql`, adds two nullable columns and two indexes to `users`).
 - `wrangler.jsonc`: take the template's `assets` block (`/__prerender/*` in `run_worker_first`, `html_handling: "none"`), add `D1_BACKUP_MODE` to `vars` (`time-travel` on the free plan), and set the dead-letter consumer's `max_batch_size` to 1. Keep a single `*/5 * * * *` cron.
 - Content: add `pricing.schema` to `src/content/en.ts` and `zh.ts` (typecheck fails otherwise) and rewrite it for the site.
-- `isIndexable(env)` is now `isIndexable(env, url)`: production pages are only indexable when `SITE_URL` is `https://<site.domain>` and the request uses that origin.
+- `isIndexable(env)` is now `isIndexable(env, url)`: production pages are only indexable when `SITE_URL` is `https://<site.domain>` and the request uses that origin. `npm run doctor` now fails (error) in production when `SITE_URL`'s origin is not exactly `https://<site.domain>` (for example the `www` host or a port), because the whole site would be noindex.
+- Waffo: rerun `node scripts/waffo-setup.mjs --apply --webhook <url> --webhook-id <id>` if a previous run registered the webhook without subscription events; they are now always included so renewals of existing subscriptions keep crediting after new-subscription sales are paused.
+- Phone-upload photos are refused 10 minutes after upload and swept every 5 minutes (previously hourly).
 
 新增：从线上站回流的 5 项生产模块（Waffo SDK、注册赠送防刷、营销页预渲染、单 Cron 错峰与免费版防爆、SEO/GEO 校验与定价页 Schema），说明见 README“生产模块”。
 站点升级：合并 upstream 后 `npm install`、`npm run db:migrate:remote`（新迁移 `0020_anti_abuse.sql`）；`wrangler.jsonc` 采用模板的 `assets`、加 `D1_BACKUP_MODE`（免费版用 `time-travel`）、死信消费者 `max_batch_size` 改 1；两份文案补 `pricing.schema`（不补 typecheck 报错）；`isIndexable` 多了请求 URL 参数，只有 `SITE_URL` 为 `https://<site.domain>` 且请求同源时可收录。

@@ -5,14 +5,19 @@ import type { RefundRequest, RefundRequestResult } from './types'
 
 const BASE_URL = 'https://api.waffo.ai'
 const REFUND_PATH = '/v1/actions/refund-ticket/create-ticket'
+// 与 SDK 调用一致的 20 秒超时：服务商卡住时不让后台退款请求一直挂着
+export const WAFFO_REFUND_TIMEOUT_MS = 20_000
 
 export async function submitWaffoMerchantRefund(merchantId: string, privateKey: string, input: RefundRequest): Promise<RefundRequestResult> {
+  // 幂等键只由业务对象推出（订单、支付、金额），不带时间窗口：Waffo 每笔支付只能退一次（assertProviderRefundAllowed），
+  // 跨分钟的网络重试、超时后重点一次都命中同一个键，不会建出第二张退款单；外部单号同理
+  const idempotencyKey = await sha256Hex(`waffo-refund:${merchantId}:${input.orderId}:${input.providerPaymentId}:${input.amountCents}:${input.currency}`)
   const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
     paymentId: input.providerPaymentId,
     reason: input.reason,
     requestedAmount: { amount: minorToDisplay(input.amountCents, input.currency), currency: input.currency },
     refundTicketMerchantExternalId: `${input.orderId}:${input.amountCents}`,
-  })
+  }, { idempotencyKey })
   return { refundId: null, ticketId: ticket?.id ?? null, status: ticket?.status ?? 'processing' }
 }
 
@@ -21,7 +26,7 @@ async function signedPost<T>(
   key: Promise<CryptoKey>,
   path: string,
   body: unknown,
-  options: { idempotent?: boolean } = {},
+  options: { idempotencyKey: string },
 ): Promise<T> {
   const bodyText = JSON.stringify(body)
   const timestamp = String(Math.floor(Date.now() / 1000))
@@ -40,12 +45,14 @@ async function signedPost<T>(
       'X-Merchant-Id': merchantId,
       'X-Timestamp': timestamp,
       'X-Signature': signature,
-      // 60 秒窗口：同一请求的网络重试命中幂等，过期后重新下单能拿到新 token
-      ...(options.idempotent === false
-        ? {}
-        : { 'X-Idempotency-Key': await sha256Hex(`${merchantId}:${path}:${bodyText}:${Math.floor(Number(timestamp) / 60)}`) }),
+      'X-Idempotency-Key': options.idempotencyKey,
     },
     body: bodyText,
+    signal: AbortSignal.timeout(WAFFO_REFUND_TIMEOUT_MS),
+  }).catch((error: unknown) => {
+    // 超时或网络中断：服务商可能已经建单，用同一个幂等键重试是安全的；不把底层错误（可能含请求信息）透出去
+    const timedOut = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+    throw new ApiError(timedOut ? 504 : 502, timedOut ? 'payment_provider_timeout' : 'payment_provider_error', `Waffo ${path} ${timedOut ? 'timed out' : 'request failed'}`)
   })
   let envelope: { data?: unknown; errors?: Array<{ message?: string }> }
   try {

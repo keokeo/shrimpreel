@@ -65,6 +65,14 @@ function hostOf(url: string) {
   }
 }
 
+function originOf(url: string) {
+  try {
+    return new URL(url).origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
 // 同一站点：完全相同，或一方是另一方的子域名（www.、发信子域名等）
 const sameSite = (a: string, b: string) => a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`)
 
@@ -95,6 +103,13 @@ export function checkConfig(input: ConfigInput): ConfigIssue[] {
     error('SITE_URL', `SITE_URL 仍是占位地址（${host}）`)
   } else if (production && !sameSite(host, input.siteDomain.toLowerCase())) {
     error('SITE_URL', `SITE_URL 的域名 ${host} 与 site.domain（${input.siteDomain}）不一致：canonical、sitemap 和 CSRF 同源校验都依赖它们一致`)
+  } else if (production && originOf(siteUrl) !== `https://${input.siteDomain.toLowerCase()}`) {
+    // 收录判定（util.ts 的 isIndexable）要求 SITE_URL 的 origin 恰好是 https://<site.domain>：
+    // 写成 www 子域、带端口时全站页面都会被加上 X-Robots-Tag: noindex、robots.txt 禁止抓取，www→根域的 301 也不会生效
+    error(
+      'SITE_URL',
+      `SITE_URL 的 origin（${originOf(siteUrl)}）不是 https://${input.siteDomain}：正式站会全站输出 noindex、robots.txt 禁止抓取。把 SITE_URL 设为 https://${input.siteDomain}（www 由 Worker 301 到根域）`,
+    )
   }
   if (production && PLACEHOLDER_HOSTS.test(input.siteDomain)) {
     error('site.domain', `src/config/site.ts 的 domain 仍是占位值（${input.siteDomain}）`)

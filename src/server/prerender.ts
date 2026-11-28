@@ -29,31 +29,59 @@ export function isPrerenderPath(pathname: string) {
   return PRERENDER_SET.has(pathname)
 }
 
-// /pricing → /__prerender/pricing.html，/ → /__prerender/index.html，/zh → /__prerender/zh.html
+// 各语言首页单独用 __root.html：文章 slug 只允许小写字母、数字和连字符（seo-check 校验），永远不会叫 __root，
+// 所以 /index 这样的合法页面不会和首页落到同一个文件上互相覆盖。
+// / → /__prerender/__root.html，/zh → /__prerender/zh/__root.html，/pricing → /__prerender/pricing.html，/index → /__prerender/index.html
+const HOME_ASSETS = new Map(LOCALES.map((locale) => [localePath(locale, '/'), `${localePath(locale, '/').replace(/\/$/, '')}/__root`]))
 export function prerenderAssetPath(pathname: string) {
-  return `${PRERENDER_PREFIX}${pathname === '/' ? 'index' : pathname.slice(1)}.html`
+  return `${PRERENDER_PREFIX}${(HOME_ASSETS.get(pathname) ?? pathname).replace(/^\//, '')}.html`
 }
 
 const NONCE_META = /<meta property="csp-nonce" content="([^"]+)"/
 const HTML_CONSENT = /^(<!DOCTYPE html>\s*<html\b[^>]*?\sdata-consent-default=")(?:granted|denied)(")/i
 
 // 构建时：把一次 SSR 输出变成模板。nonce 是 16 字节随机数的 base64，整页替换不会误伤其他内容
+// 占位符只出现在受控的属性位上：<tag ... nonce="…">、<meta property="csp-nonce" content="…">、<html ... data-consent-default="…">。
+// 正文文本里的引号会被 React 转义成 &quot;，所以正文就算出现同样的字面文本也不会匹配这些属性形式，填充时不会误改正文。
+const NONCE_ATTR = (value: string) => ` nonce="${value}"`
+const NONCE_META_ATTR = (value: string) => `<meta property="csp-nonce" content="${value}"`
+const HTML_CONSENT_PLACEHOLDER = /^(<!DOCTYPE html>\s*<html\b[^>]*?\sdata-consent-default=")__SR_CONSENT_DEFAULT__(")/i
+// createNonce 输出 base64；不是这个字符集的值不能写进属性（防止属性逃逸）
+const NONCE_VALUE = /^[A-Za-z0-9+/=_-]{1,128}$/
+
+// 构建时：把一次 SSR 输出变成模板。只替换属性位上的 nonce，替换后正文里不能再残留 nonce
 export function toTemplate(html: string) {
   const nonce = html.match(NONCE_META)?.[1]
   if (!nonce) throw new Error('prerender: SSR 输出里没有 csp-nonce')
-  let template = html.split(nonce).join(NONCE_PLACEHOLDER)
+  if (html.includes(NONCE_ATTR(NONCE_PLACEHOLDER)) || HTML_CONSENT_PLACEHOLDER.test(html)) {
+    throw new Error('prerender: SSR 输出的属性位里已经有占位符，模板无法区分')
+  }
+  let template = html.split(NONCE_ATTR(nonce)).join(NONCE_ATTR(NONCE_PLACEHOLDER)).split(NONCE_META_ATTR(nonce)).join(NONCE_META_ATTR(NONCE_PLACEHOLDER))
   // 只看 <html> 开始标签本身：站点没配 GA4/Clarity 时没有这个属性，正文里出现同名文本也不算
   if (/^<!DOCTYPE html>\s*<html\b[^>]*\sdata-consent-default="/i.test(html)) {
     if (!HTML_CONSENT.test(template)) throw new Error('prerender: <html> 上的 data-consent-default 位置不符合预期')
     template = template.replace(HTML_CONSENT, `$1${CONSENT_PLACEHOLDER}$2`)
   }
-  if (template.includes(nonce)) throw new Error('prerender: nonce 未替换干净')
+  // nonce 出现在属性以外的位置（例如序列化进脚本数据）时模板填不全，宁可构建失败
+  if (template.includes(nonce)) throw new Error('prerender: nonce 出现在属性以外的位置，未替换干净')
   return template
 }
 
-// 请求时：填入本次的 nonce 和同意默认值
+// 请求时：只在属性位上填入本次的 nonce 和同意默认值，正文里的同名字面文本保持原样
 export function fillTemplate(template: string, nonce: string, consentDefault: Consent) {
-  return template.split(NONCE_PLACEHOLDER).join(nonce).replace(CONSENT_PLACEHOLDER, consentDefault)
+  if (!NONCE_VALUE.test(nonce)) throw new Error('prerender: nonce 格式不合法')
+  if (consentDefault !== 'granted' && consentDefault !== 'denied') throw new Error('prerender: 同意默认值不合法')
+  return template
+    .split(NONCE_ATTR(NONCE_PLACEHOLDER))
+    .join(NONCE_ATTR(nonce))
+    .split(NONCE_META_ATTR(NONCE_PLACEHOLDER))
+    .join(NONCE_META_ATTR(nonce))
+    .replace(HTML_CONSENT_PLACEHOLDER, `$1${consentDefault}$2`)
+}
+
+// 模板是否可用：至少有 csp-nonce meta 的占位符（构建时写入）
+export function isTemplate(template: string) {
+  return template.includes(NONCE_META_ATTR(NONCE_PLACEHOLDER))
 }
 
 export async function servePrerendered(request: Request, env: Env, url: URL, nonce: string, consentDefault: Consent): Promise<Response | null> {
@@ -71,7 +99,7 @@ export async function servePrerendered(request: Request, env: Env, url: URL, non
     return null
   }
   const template = await asset.text()
-  if (!template.includes(NONCE_PLACEHOLDER)) return null
+  if (!isTemplate(template)) return null
   const headers = new Headers({ 'Content-Type': 'text/html; charset=utf-8', [PRERENDER_HEADER]: '1' })
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
   return new Response(fillTemplate(template, nonce, consentDefault), { status: 200, headers })

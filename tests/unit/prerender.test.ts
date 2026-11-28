@@ -17,6 +17,7 @@ import {
   toTemplate,
 } from '#/server/prerender'
 import { reportPvuvCrawlerHit } from '#/server/pvuv'
+import { assertDistinctAssetPaths } from '../../scripts/build-release.mjs'
 import { PUBLIC_PATHS } from '#/server/seo'
 
 // 用假的 TanStack SSR 入口隔离验证：预渲染命中与回退到实时 SSR 两条路径
@@ -68,9 +69,21 @@ describe('营销页预渲染：模板与路径', () => {
     for (const path of ['/contact', '/report', '/verify', '/sign-in', '/dashboard', '/pricing/', '/en/pricing']) expect(isPrerenderPath(path)).toBe(false)
     const publicPages = new Set(PUBLIC_PATHS.flatMap((p) => LOCALES.map((locale) => localePath(locale, p))))
     for (const path of PRERENDER_PATHS) expect(publicPages.has(path), path).toBe(true)
-    expect(prerenderAssetPath('/')).toBe('/__prerender/index.html')
-    expect(prerenderAssetPath('/zh')).toBe('/__prerender/zh.html')
+    expect(prerenderAssetPath('/')).toBe('/__prerender/__root.html')
+    expect(prerenderAssetPath('/zh')).toBe('/__prerender/zh/__root.html')
     expect(prerenderAssetPath('/zh/pricing')).toBe('/__prerender/zh/pricing.html')
+  })
+
+  it('首页与 /index 这类合法页面映射到不同模板文件，全部预渲染路径互不碰撞', () => {
+    expect(prerenderAssetPath('/index')).toBe('/__prerender/index.html')
+    expect(prerenderAssetPath('/zh/index')).toBe('/__prerender/zh/index.html')
+    expect(prerenderAssetPath('/index')).not.toBe(prerenderAssetPath('/'))
+    expect(prerenderAssetPath('/zh/index')).not.toBe(prerenderAssetPath('/zh'))
+    const files = [...PRERENDER_PATHS, '/index', '/zh/index'].map(prerenderAssetPath)
+    expect(new Set(files).size).toBe(files.length)
+    // 构建脚本在写文件前做同样的检查
+    expect(() => assertDistinctAssetPaths([...PRERENDER_PATHS, '/index'])).not.toThrow()
+    expect(() => assertDistinctAssetPaths(['/pricing', '/pricing'])).toThrow('映射到同一个模板')
   })
 
   it('占位符用模板通用前缀，不含任何站点品牌', () => {
@@ -88,6 +101,26 @@ describe('营销页预渲染：模板与路径', () => {
     expect(fillTemplate(template, 'other', 'denied')).toContain('data-consent-default="denied"')
     // 没配 GA4/Clarity 时 <html> 上没有同意属性，模板照样能生成
     expect(toTemplate(SSR.replace(' data-consent-default="granted"', ''))).not.toContain(CONSENT_PLACEHOLDER)
+  })
+
+  it('正文里出现占位符字面文本时不会被误改；只填属性位，填入值做格式校验', () => {
+    const body = '<p>Docs: the template uses __SR_CSP_NONCE__ and __SR_CONSENT_DEFAULT__ as placeholders, nonce=&quot;__SR_CSP_NONCE__&quot;</p>'
+    const ssr = SSR.replace('<p>data-consent-default="granted" in copy</p>', body)
+    const template = toTemplate(ssr)
+    expect(template).toContain(body)
+    const filled = fillTemplate(template, 'abc123+/=', 'denied')
+    expect(filled).toContain(body)
+    expect(filled).toContain('nonce="abc123+/="')
+    expect(filled).toContain('<meta property="csp-nonce" content="abc123+/="')
+    expect(filled.startsWith('<!doctype html><html lang="en" data-consent-default="denied">')).toBe(true)
+    // 能逃逸出属性的值一律拒绝
+    expect(() => fillTemplate(template, 'x" onload="alert(1)', 'granted')).toThrow('nonce 格式不合法')
+    expect(() => fillTemplate(template, 'abc', 'granted"><script>' as never)).toThrow('同意默认值不合法')
+  })
+
+  it('nonce 出现在属性以外（例如序列化进脚本数据）时构建失败，而不是生成填不全的模板', () => {
+    const leaked = SSR.replace('</body>', `<script nonce="${NONCE}">window.__STATE__={"n":"${NONCE}"}</script></body>`)
+    expect(() => toTemplate(leaked)).toThrow('属性以外')
   })
 
   it('SSR 输出缺少 nonce 时构建失败，不生成无法匹配 CSP 的模板', () => {
@@ -130,7 +163,7 @@ describe('营销页预渲染：模板与路径', () => {
 })
 
 describe('营销页预渲染：Worker 入口', () => {
-  const assets = () => assetsWith({ '/__prerender/index.html': toTemplate(SSR), '/__prerender/pricing.html': toTemplate(SSR) })
+  const assets = () => assetsWith({ '/__prerender/__root.html': toTemplate(SSR), '/__prerender/pricing.html': toTemplate(SSR) })
   const prodEnv = () => ({ APP_ENV: 'production', SITE_URL: ORIGIN, ASSETS: assets() }) as unknown as Env
 
   it('每次请求独立 nonce、按 cf-ipcountry 注入同意默认值，安全头齐全；正式域不带 noindex', async () => {
@@ -199,7 +232,7 @@ describe('营销页预渲染：Worker 入口', () => {
 
   it('内部模板前缀 /__prerender/* 对外 404 + noindex，且两份 wrangler 配置让它先进 Worker', async () => {
     const env = prodEnv()
-    for (const path of [`${PRERENDER_PREFIX}index.html`, `${PRERENDER_PREFIX}missing.html`]) {
+    for (const path of [`${PRERENDER_PREFIX}__root.html`, `${PRERENDER_PREFIX}index.html`, `${PRERENDER_PREFIX}missing.html`]) {
       for (const method of ['GET', 'HEAD']) {
         const res = await worker.fetch(new Request(`${ORIGIN}${path}`, { method }), env, ctx)
         expect(res.status, `${method} ${path}`).toBe(404)

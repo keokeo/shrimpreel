@@ -189,20 +189,19 @@ export async function evaluateSignupBonus(
   const aliasHit = await env.DB.prepare('SELECT 1 AS hit FROM users WHERE bonus_email_hash = ? LIMIT 1')
     .bind(emailHash)
     .first<{ hit: number }>()
-  if (aliasHit) {
+  if (aliasHit || (await legacyBonusAliasExists(env.DB, email))) {
     return { grantBonus: false, reason: 'alias_claimed', ipHash, emailHash }
   }
 
   if (ipHash) {
     const nowMs = Date.parse(nowIsoStr)
-    const sinceIso = new Date(nowMs - IP_WINDOW_MS).toISOString()
     const [d1Row, kvRaw] = await Promise.all([
       env.DB.prepare(
         'SELECT COUNT(*) AS n FROM users WHERE signup_ip_hash = ? AND bonus_email_hash IS NOT NULL AND created_at >= ?',
       )
-        .bind(ipHash, sinceIso)
+        .bind(ipHash, ipWindowStart(nowIsoStr))
         .first<{ n: number }>(),
-      env.KV ? env.KV.get(`signup-ip:${ipHash}`) : Promise.resolve(null),
+      readSignupIpStamps(env.KV, ipHash),
     ])
     const kvStamps = parseRecentTimestamps(kvRaw, nowMs - IP_WINDOW_MS)
     const recentBonuses = Math.max(d1Row?.n ?? 0, kvStamps.length)
@@ -214,14 +213,82 @@ export async function evaluateSignupBonus(
   return { grantBonus: true, ipHash, emailHash }
 }
 
-// 发放成功后记一笔 KV 时间戳：D1 读到写入前的并发注册时，KV 仍能兜住同网段的连续领取
+function ipWindowStart(nowIsoStr: string) {
+  return new Date(Date.parse(nowIsoStr) - IP_WINDOW_MS).toISOString()
+}
+
+// 第 3 层的原子兜底：和建号、发赠送放在同一个 db.batch 里，写入后同网段 24 小时内领过赠送的人数超过上限时
+// credit_guard 的 CHECK (ok = 1) 失败，整个 batch 回滚（调用方降级为不送分建号）。
+// 先读后写的 evaluateSignupBonus 挡不住同一时刻的并发注册，这条在事务里重新计数
+export function signupIpGuardStatements(db: D1Database, ipHash: string | null, nowIsoStr: string): D1PreparedStatement[] {
+  if (!ipHash) return []
+  return [
+    db
+      .prepare(
+        `INSERT INTO credit_guard (ok) SELECT COUNT(*) <= ? FROM users
+         WHERE signup_ip_hash = ? AND bonus_email_hash IS NOT NULL AND created_at >= ?`,
+      )
+      .bind(MAX_SIGNUP_BONUSES_PER_IP_24H, ipHash, ipWindowStart(nowIsoStr)),
+    db.prepare('DELETE FROM credit_guard'),
+  ]
+}
+
+// 升级前已经领过注册赠送的老用户没有 bonus_email_hash（迁移拿不到加盐用的 SESSION_SECRET，没法回填）。
+// 这里按同一规则把存量 users.email 在 SQL 里规范化（小写、去 +tag、Gmail/Googlemail 去点）再比对，
+// 只看同域名、bonus_email_hash 为空、且流水里确实有 signup_bonus 的账户，防止老用户换别名再领一次
+export async function legacyBonusAliasExists(db: D1Database, email: string): Promise<boolean> {
+  const canonical = canonicalBonusEmail(email)
+  const at = canonical.lastIndexOf('@')
+  if (at <= 0) return false
+  const local = canonical.slice(0, at)
+  const domain = canonical.slice(at + 1)
+  const domains = domain === 'gmail.com' ? ['gmail.com', 'googlemail.com'] : [domain]
+  const hit = await db
+    .prepare(
+      `WITH c AS (
+         SELECT id,
+           lower(substr(email, 1, instr(email, '@') - 1)) AS l,
+           rtrim(lower(substr(email, instr(email, '@') + 1)), '.') AS d
+         FROM users
+         WHERE bonus_email_hash IS NULL AND instr(email, '@') > 1
+           AND rtrim(lower(substr(email, instr(email, '@') + 1)), '.') IN (?1, ?2)
+       )
+       SELECT 1 AS hit FROM c
+       WHERE (CASE WHEN c.d IN ('gmail.com', 'googlemail.com')
+                THEN replace(CASE WHEN instr(c.l, '+') > 0 THEN substr(c.l, 1, instr(c.l, '+') - 1) ELSE c.l END, '.', '')
+                ELSE CASE WHEN instr(c.l, '+') > 0 THEN substr(c.l, 1, instr(c.l, '+') - 1) ELSE c.l END
+              END) = ?3
+         AND EXISTS (SELECT 1 FROM credit_ledger WHERE user_id = c.id AND reason = 'signup_bonus')
+       LIMIT 1`,
+    )
+    .bind(domains[0], domains[1] ?? domains[0], local)
+    .first<{ hit: number }>()
+  return Boolean(hit)
+}
+
+// KV 只是加速与兜底，读写失败（限额、短暂故障）都不能让登录失败：读失败按“没有记录”处理，D1 计数和事务守卫照常生效
+async function readSignupIpStamps(kv: KVNamespace | undefined, ipHash: string): Promise<string | null> {
+  if (!kv) return null
+  try {
+    return await kv.get(`signup-ip:${ipHash}`)
+  } catch (error) {
+    console.warn('[anti-abuse] signup ip KV read failed, falling back to D1', error instanceof Error ? error.name : 'error')
+    return null
+  }
+}
+
+// 发放成功后记一笔 KV 时间戳：D1 计数之外的第二份记录。写失败只记日志，不影响已经完成的注册
 export async function recordSignupIpBonus(kv: KVNamespace | undefined, ipHash: string | null, nowIsoStr: string): Promise<void> {
   if (!kv || !ipHash) return
   const key = `signup-ip:${ipHash}`
   const nowMs = Date.parse(nowIsoStr)
-  const existing = parseRecentTimestamps(await kv.get(key), nowMs - IP_WINDOW_MS)
-  existing.push(nowMs)
-  await kv.put(key, JSON.stringify(existing.slice(-16)), { expirationTtl: IP_WINDOW_TTL_SECONDS })
+  try {
+    const existing = parseRecentTimestamps(await kv.get(key), nowMs - IP_WINDOW_MS)
+    existing.push(nowMs)
+    await kv.put(key, JSON.stringify(existing.slice(-16)), { expirationTtl: IP_WINDOW_TTL_SECONDS })
+  } catch (error) {
+    console.warn('[anti-abuse] signup ip KV write failed', error instanceof Error ? error.name : 'error')
+  }
 }
 
 function parseRecentTimestamps(raw: string | null, minMs: number): number[] {

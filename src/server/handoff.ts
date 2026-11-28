@@ -1,15 +1,16 @@
 import { Hono } from 'hono'
 import { rateLimit, readJson } from './http'
 import { readImageFile, readUploadForm } from './media'
-import { HANDOFF_PREFIX } from './retention'
+import { HANDOFF_PREFIX, HANDOFF_TTL_MS } from './retention'
 import type { AppContext } from './types'
 import { ApiError, randomToken, sha256Hex } from './util'
 
 // 扫码用手机传图：照片经 R2 中转回桌面浏览器，桌面再走正常的 selectFile → /api/uploads（审核在那一步）。
 // 用 R2 而不是 KV：R2 强一致，KV 跨机房最长 60 秒才可见，还会缓存“不存在”，轮询会卡住。
 // 对象：handoff/<sha256(token)>/pending（等待中，customMetadata.expiresAt）→ 手机传完后换成 handoff/<hash>/photo → 桌面取走后留一个空的 taken 标记（再传返回 handoff_used 而不是 handoff_expired）；
-// 桌面取走即删，没取走的由 Cron 在 1 小时后清掉（retention.ts 的 sweepHandoff）。token 只在二维码的 URL fragment 里，不进日志。
-export const HANDOFF_TTL_MS = 10 * 60_000
+// 桌面取走即删；照片上传后超过 HANDOFF_TTL_MS 没被取走就不再交付（/take 实时校验，返回 410），
+// 物理对象由 Cron 每 5 分钟清理（retention.ts 的 sweepHandoff，HANDOFF_MAX_AGE_MS）。token 只在二维码的 URL fragment 里，不进日志。
+export { HANDOFF_TTL_MS }
 
 export const handoffRoutes = new Hono<AppContext>()
 
@@ -64,6 +65,12 @@ handoffRoutes.post('/take', async (c) => {
   const keys = await keysFor(body.token)
   c.header('Cache-Control', 'no-store')
   const object = await c.env.MEDIA.get(keys.photo)
+  // 照片超过可取窗口：立即删掉并按过期处理，不等 Cron（Cron 错峰后最长要等 5 分钟才清理）
+  if (object && Date.now() - object.uploaded.getTime() > HANDOFF_TTL_MS) {
+    await object.body?.cancel()
+    await c.env.MEDIA.delete(keys.photo)
+    throw new ApiError(410, 'handoff_expired')
+  }
   if (object) {
     const bytes = await object.arrayBuffer()
     await c.env.MEDIA.put(keys.taken, new Uint8Array(0))

@@ -417,18 +417,23 @@ export async function failGeneration(env: Env, generationId: string, code: strin
 }
 
 export interface ScheduledMaintenanceOptions {
-  // 补投卡住的队列任务、超时任务判失败退款（默认 true）
+  // 补投卡住的队列任务、超时任务判失败退款、清理过期的手机传图中转对象（默认 true）
   jobSweep?: boolean
   // 清理过期会话与长期未付订单、到期积分作废、订阅到期、年付补发、pending 订单查单（默认 true）
   fullSweep?: boolean
-  // 媒体留存清理与手机传图中转清理（含 R2 List，默认 true）
+  // 媒体留存清理（含 R2 List，默认 true）
   mediaSweep?: boolean
 }
 
 // 定时维护：由 src/server/cron.ts 按 UTC 分钟错峰调用。不传参数时三类都做（与拆分前一致）
 export async function runScheduledMaintenance(env: Env, options: ScheduledMaintenanceOptions = {}) {
   const { jobSweep = true, fullSweep = true, mediaSweep = true } = options
-  if (jobSweep) await sweepStuckJobs(env)
+  if (jobSweep) {
+    await sweepStuckJobs(env)
+    // 手机传图的中转对象（handoff/）：每次都清（只 List 一个小前缀，开销很低），物理留存不超过 HANDOFF_MAX_AGE_MS + 5 分钟
+    const handoff = await sweepHandoff(env)
+    if (handoff) console.log('handoff sweep', handoff)
+  }
   if (fullSweep) {
     const db = env.DB
     const now = nowIso()
@@ -455,9 +460,6 @@ export async function runScheduledMaintenance(env: Env, options: ScheduledMainte
   if (mediaSweep) {
     const swept = await sweepExpiredMedia(env)
     if (swept.uploads || swept.outputs) console.log('retention sweep', swept)
-    // 手机传图的中转对象（handoff/）：没被取走的最长保留 1 小时
-    const handoff = await sweepHandoff(env)
-    if (handoff) console.log('handoff sweep', handoff)
   }
 
   if (fullSweep) {

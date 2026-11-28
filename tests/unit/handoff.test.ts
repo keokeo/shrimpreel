@@ -1,17 +1,17 @@
 import { Hono } from 'hono'
 import { describe, expect, it, vi } from 'vitest'
 import { handoffRoutes } from '../../src/server/handoff'
-import { expiredHandoffKeys, sweepHandoff } from '../../src/server/retention'
+import { HANDOFF_MAX_AGE_MS, HANDOFF_TTL_MS, expiredHandoffKeys, sweepHandoff } from '../../src/server/retention'
 import { ApiError } from '../../src/server/util'
 
 const NOW = Date.parse('2026-10-31T12:00:00Z')
 const minutesAgo = (n: number) => new Date(NOW - n * 60_000)
 
 describe('手机传图中转对象的清理', () => {
-  it('只选出上传超过 1 小时的对象', () => {
+  it('只选出上传超过 HANDOFF_MAX_AGE_MS（20 分钟）的对象', () => {
     const objects = [
-      { key: 'handoff/a/pending', uploaded: minutesAgo(61) },
-      { key: 'handoff/b/photo', uploaded: minutesAgo(59) },
+      { key: 'handoff/a/pending', uploaded: minutesAgo(21) },
+      { key: 'handoff/b/photo', uploaded: minutesAgo(19) },
       { key: 'handoff/c/taken', uploaded: minutesAgo(180) },
     ]
     expect(expiredHandoffKeys(objects, NOW)).toEqual(['handoff/a/pending', 'handoff/c/taken'])
@@ -56,5 +56,53 @@ describe('手机传图中转对象的清理', () => {
     expect(response.status).toBe(429)
     expect(limit).toHaveBeenCalledWith({ key: 'handoff-take:198.51.100.9' })
     expect(get).not.toHaveBeenCalled()
+  })
+
+  describe('POST /take 实时校验照片可取窗口（不依赖 Cron 删除）', () => {
+    const app = new Hono()
+      .onError((err, c) => (err instanceof ApiError ? c.json({ error: err.code }, err.status as 410) : c.text('err', 500)))
+      .route('/api/handoff', handoffRoutes)
+    const take = (env: Env) =>
+      app.request('/api/handoff/take', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'b'.repeat(43) }) }, env)
+    function media(uploadedMinutesAgo: number) {
+      const deleted: string[] = []
+      const put = vi.fn(async () => ({}))
+      const env = {
+        PUBLIC_LIMITER: { limit: async () => ({ success: true }) },
+        MEDIA: {
+          get: async (key: string) =>
+            key.endsWith('/photo')
+              ? { uploaded: new Date(Date.now() - uploadedMinutesAgo * 60_000), body: new ReadableStream(), httpMetadata: { contentType: 'image/jpeg' }, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }
+              : null,
+          head: async () => null,
+          put,
+          delete: async (key: string) => void deleted.push(key),
+        },
+      } as unknown as Env
+      return { env, deleted, put }
+    }
+
+    it(`上传后 ${HANDOFF_TTL_MS / 60_000} 分钟内取走：返回照片并留下 taken 标记`, async () => {
+      const { env, deleted, put } = media(HANDOFF_TTL_MS / 60_000 - 1)
+      const res = await take(env)
+      expect(res.status).toBe(200)
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]))
+      expect(put).toHaveBeenCalledWith(expect.stringMatching(/\/taken$/), expect.any(Uint8Array))
+      expect(deleted).toEqual([expect.stringMatching(/\/photo$/)])
+    })
+
+    it('超过可取窗口立即 410，并当场删掉照片，不再交付', async () => {
+      const { env, deleted, put } = media(HANDOFF_TTL_MS / 60_000 + 1)
+      const res = await take(env)
+      expect(res.status).toBe(410)
+      expect(await res.json()).toEqual({ error: 'handoff_expired' })
+      expect(deleted).toEqual([expect.stringMatching(/\/photo$/)])
+      expect(put).not.toHaveBeenCalled()
+    })
+  })
+
+  it('物理留存上限 = 二维码有效期 + 照片可取窗口，远小于原来的 1 小时', () => {
+    expect(HANDOFF_MAX_AGE_MS).toBe(2 * HANDOFF_TTL_MS)
+    expect(HANDOFF_MAX_AGE_MS).toBeLessThanOrEqual(20 * 60_000)
   })
 })
