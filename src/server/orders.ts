@@ -99,11 +99,10 @@ async function applyEvent(env: Env, provider: PaymentProviderId, event: PaymentE
       if (configuredStoreId && event.storeId && event.storeId !== configuredStoreId) {
         return { status: 'ignored', orderId: null, note: `order of another store: ${event.storeId}` }
       }
-      // 已验签且属于当前店铺（或缺失订单号与支付单号的纯 REF_ 退款失败回调）：
+      // 已验签且属于当前店铺（或缺失订单号与支付单号的未关联退款失败回调，如纯 REF_ 事件）：
       // 不能静默忽略，持久化为 review（orderId: null）并触发退款待人工对账告警
       const storeScoped = Boolean(configuredStoreId && event.storeId === configuredStoreId)
-      const unlinkedRefundFailure =
-        !event.orderId && !event.providerPaymentId && Boolean(event.refundId || event.ticketId || event.attemptKey || event.eventId.startsWith('REF_'))
+      const unlinkedRefundFailure = !event.orderId && !event.providerPaymentId
       if (storeScoped || unlinkedRefundFailure) {
         const detail = [
           'unmatched refund_failed: order not found, manual reconciliation required',
@@ -882,6 +881,12 @@ export async function refundOrder(db: D1Database, order: OrderRow, refund: Refun
            status = ?, refunded_at = ?, updated_at = ? WHERE id = ? AND status = 'paid'`,
         )
         .bind(plan.credits, plan.amountCents, plan.full ? 'refunded' : 'paid', now, now, order.id),
+      db
+        .prepare(
+          `UPDATE refund_attempts SET error = NULL, updated_at = ?
+           WHERE order_id = ? AND provider_refund_id = ? AND status = 'succeeded' AND error LIKE 'review:%'`,
+        )
+        .bind(now, order.id, refund.refundKey),
     ], referral)
   } catch (error) {
     if (isUniqueConstraintError(error)) return false
@@ -901,11 +906,14 @@ async function batchWithOptional(db: D1Database, statements: D1PreparedStatement
   }
 }
 
+const REFUND_REVIEW_HOLD_PREFIX = 'review:'
+
 // 向支付商发起退款并持久化本次尝试：
 // - 进行中（pending）的规范 0023 同金额退款在网络超时/5xx 重试时复用同一 attempt.attemptKey（相同幂等键与外部单号）；
 // - 0023 迁移前已存在且 attempt_key 为 NULL（或未带规范前缀）的遗留在途尝试存在幂等头版本歧义，
-//   绝不盲目切换/重算幂等头重发 POST：先向支付商做精确状态查询（如支持），确认已终结失败或未建单后才关闭旧行并新建 0023 尝试，
-//   仍在处理中则同步返回现工单，已成功或状态不明/不支持查询时记录 review 告警并转人工对账；
+//   绝不盲目切换/重算幂等头重发 POST：先向支付商做精确状态查询（如支持），仅在明确完整确认 failed / rejected / not_found 后才关闭旧行并新建 0023 尝试，
+//   在途（under_review / pending / processing 等）直接返回现工单，已成功或查单失败/响应不完整/状态不明/不支持查询时持久化 review 挂起态并返回 409，
+//   人工核销前持久化阻断后续一切重复 POST；
 // - 一旦同步返回或异步 webhook 按 attempt_key / ticket_id 精确终结为 failed/rejected，该尝试关闭，
 //   下次同金额退款新建 attempt 与新 attemptKey，避免重放旧 2xx，也不误伤同订单其他进行中的退款尝试
 export async function requestProviderRefund(
@@ -915,6 +923,12 @@ export async function requestProviderRefund(
   input: { providerPaymentId: string; amountCents: number; fullAmount: boolean; currency: string; reason: string },
 ): Promise<RefundRequestResult & { attemptId: string; attemptKey: string }> {
   if (!provider.refund) throw new ApiError(409, 'refund_unsupported')
+  await assertNoRefundReviewHold(db, {
+    orderId: order.id,
+    provider: provider.id,
+    amountCents: input.amountCents,
+    currency: input.currency,
+  })
   let attempt = await acquireRefundAttempt(db, {
     orderId: order.id,
     provider: provider.id,
@@ -924,6 +938,12 @@ export async function requestProviderRefund(
   if (attempt.ambiguousLegacy) {
     const resolved = await resolveLegacyRefundAttempt(db, order, provider, input, attempt)
     if (resolved.kind === 'in_flight') return resolved.result
+    await assertNoRefundReviewHold(db, {
+      orderId: order.id,
+      provider: provider.id,
+      amountCents: input.amountCents,
+      currency: input.currency,
+    })
     attempt = await acquireRefundAttempt(db, {
       orderId: order.id,
       provider: provider.id,
@@ -931,7 +951,14 @@ export async function requestProviderRefund(
       currency: input.currency,
     })
     if (attempt.ambiguousLegacy) {
-      await recordLegacyRefundReview(db, provider.id, order.id, attempt, 'ambiguous_after_close', '遗留退款尝试仍存在歧义，请前往支付商后台核查后再决定是否重试')
+      await recordLegacyRefundReview(
+        db,
+        provider.id,
+        order.id,
+        attempt,
+        'ambiguous_after_close',
+        '遗留退款尝试仍存在歧义，请前往支付商后台核查后再决定是否重试',
+      )
     }
   }
   const result = await provider.refund({
@@ -967,6 +994,43 @@ type AcquiredRefundAttempt = {
   ambiguousLegacy: boolean
 }
 
+async function assertNoRefundReviewHold(
+  db: D1Database,
+  input: { orderId: string; provider: PaymentProviderId; amountCents: number; currency: string },
+) {
+  const held = await db
+    .prepare(
+      `SELECT id, attempt_key, status, provider_ticket_id, provider_refund_id, error
+       FROM refund_attempts
+       WHERE order_id = ? AND provider = ? AND amount_cents = ? AND currency = ?
+         AND status IN ('pending', 'succeeded') AND error LIKE 'review:%'
+       ORDER BY updated_at DESC, created_at DESC LIMIT 1`,
+    )
+    .bind(input.orderId, input.provider, input.amountCents, input.currency)
+    .first<{
+      id: string
+      attempt_key: string | null
+      status: string
+      provider_ticket_id: string | null
+      provider_refund_id: string | null
+      error: string
+    }>()
+  if (!held) return
+  console.warn('[orders] blocked refund retry while manual reconciliation hold is active', {
+    provider: input.provider,
+    orderId: input.orderId,
+    attemptId: held.id,
+    attemptKey: held.attempt_key,
+    status: held.status,
+    hold: held.error,
+  })
+  throw new ApiError(
+    409,
+    'refund_reconciliation_required',
+    `该笔退款尝试（${held.id}）已挂起等待人工核查（${held.error}），人工核销前已阻止重复提交退款；请先前往支付商后台核查原始退款工单状态`,
+  )
+}
+
 async function resolveLegacyRefundAttempt(
   db: D1Database,
   order: Pick<OrderRow, 'id' | 'package_id'>,
@@ -984,16 +1048,30 @@ async function resolveLegacyRefundAttempt(
       `存在 0023 迁移前遗留在途退款尝试（${attempt.attemptKey}），且支付商不支持精确查单；请先前往支付商后台核查原始退款工单状态后再决定是否重试`,
     )
   }
-  const lookup = await provider.fetchRefundAttemptStatus!({
-    orderId: order.id,
-    providerPaymentId: input.providerPaymentId,
-    amountCents: input.amountCents,
-    attemptKey: attempt.attemptKey,
-    ticketId: attempt.ticketId,
-  })
+  let lookup: Awaited<ReturnType<NonNullable<PaymentProvider['fetchRefundAttemptStatus']>>>
+  try {
+    lookup = await provider.fetchRefundAttemptStatus({
+      orderId: order.id,
+      providerPaymentId: input.providerPaymentId,
+      amountCents: input.amountCents,
+      attemptKey: attempt.attemptKey,
+      ticketId: attempt.ticketId,
+    })
+  } catch (error) {
+    const errorCode = error instanceof ApiError ? error.code : 'lookup_error'
+    return await recordLegacyRefundReview(
+      db,
+      provider.id,
+      order.id,
+      attempt,
+      'lookup_failed',
+      `查询遗留退款尝试（${attempt.attemptKey}）在支付商侧的状态失败（${errorCode}），系统已挂起并阻止重复提交；请先前往支付商后台核查原始退款工单状态后再决定是否重试`,
+      { state: 'ambiguous', ticketId: attempt.ticketId, refundId: attempt.refundId, rawStatus: errorCode },
+    )
+  }
   const now = nowIso()
   if (lookup.state === 'pending') {
-    // 支付商确认原始工单仍在处理中：同步回写工单/退款号（保持 attempt_key 原状，确保后续误点重试仍走查单而不漂移 POST）
+    // 支付商确认原始工单仍在处理中（pending / under_review / processing 等）：同步回写工单/退款号（保持 attempt_key 原状，确保后续误点重试仍走查单而不漂移 POST）
     await db
       .prepare(
         `UPDATE refund_attempts
@@ -1016,17 +1094,6 @@ async function resolveLegacyRefundAttempt(
     }
   }
   if (lookup.state === 'succeeded') {
-    await db
-      .prepare(
-        `UPDATE refund_attempts
-         SET status = 'succeeded',
-             provider_ticket_id = COALESCE(?, provider_ticket_id),
-             provider_refund_id = COALESCE(?, provider_refund_id),
-             updated_at = ?
-         WHERE id = ? AND status = 'pending'`,
-      )
-      .bind(lookup.ticketId ?? null, lookup.refundId ?? null, now, attempt.id)
-      .run()
     const refs = [lookup.refundId ? `refundId=${lookup.refundId}` : null, lookup.ticketId ? `ticketId=${lookup.ticketId}` : null]
       .filter(Boolean)
       .join(', ')
@@ -1038,6 +1105,7 @@ async function resolveLegacyRefundAttempt(
       'succeeded',
       `支付商后台显示遗留退款尝试（${attempt.attemptKey}${refs ? `, ${refs}` : ''}）已退款成功，系统已阻止重复提交；请前往支付商后台核查，如回调遗漏请改用“仅记账”补登`,
       lookup,
+      { markSucceeded: true },
     )
   }
   if (lookup.state === 'failed' || lookup.state === 'rejected') {
@@ -1056,7 +1124,7 @@ async function resolveLegacyRefundAttempt(
     return { kind: 'closed' }
   }
   if (lookup.state === 'not_found') {
-    // 支付商精确查询确认带后缀与不带后缀的外部单号均无工单或退款记录：关闭遗留行，改用全新 0023 尝试与规范幂等键发起
+    // 支付商精确查询返回完整结构并确认带后缀与不带后缀的外部单号均无工单或退款记录：关闭遗留行，改用全新 0023 尝试与规范幂等键发起
     await db
       .prepare(
         `UPDATE refund_attempts
@@ -1067,13 +1135,14 @@ async function resolveLegacyRefundAttempt(
       .run()
     return { kind: 'closed' }
   }
+  const reason = lookup.rawStatus === 'incomplete_lookup_response' ? 'incomplete_response' : 'ambiguous'
   return await recordLegacyRefundReview(
     db,
     provider.id,
     order.id,
     attempt,
-    'ambiguous',
-    `遗留退款尝试（${attempt.attemptKey}）在支付商侧状态不明确（${lookup.rawStatus ?? 'unknown'}），系统已阻止重复提交；请先前往支付商（如 Waffo）后台核查原始退款工单状态后再决定是否重试`,
+    reason,
+    `遗留退款尝试（${attempt.attemptKey}）在支付商侧状态不明确（${lookup.rawStatus ?? 'unknown'}），系统已挂起并阻止重复提交；请先前往支付商（如 Waffo）后台核查原始退款工单状态后再决定是否重试`,
     lookup,
   )
 }
@@ -1086,7 +1155,10 @@ async function recordLegacyRefundReview(
   reason: string,
   message: string,
   lookup?: { state: string; ticketId: string | null; refundId: string | null; rawStatus: string | null },
+  options: { markSucceeded?: boolean } = {},
 ): Promise<never> {
+  const now = nowIso()
+  const holdCode = `${REFUND_REVIEW_HOLD_PREFIX}${reason}`
   const detail = [
     `ambiguous legacy refund attempt (${reason}): manual reconciliation required`,
     `attemptId=${attempt.id}`,
@@ -1105,15 +1177,40 @@ async function recordLegacyRefundReview(
     reason,
     lookup: lookup ?? null,
   })
-  await recordEvent(
-    db,
-    provider,
-    { eventId: `legacy_refund_reconcile:${attempt.id}:${reason}`, eventType: 'refund.reconcile' },
-    orderId,
-    'review',
-    detail,
-    JSON.stringify({ orderId, attemptId: attempt.id, attemptKey: attempt.attemptKey, reason, lookup: lookup ?? null }),
-  )
+  const holdStatement = options.markSucceeded
+    ? db
+        .prepare(
+          `UPDATE refund_attempts
+           SET status = 'succeeded',
+               provider_ticket_id = COALESCE(?, provider_ticket_id),
+               provider_refund_id = COALESCE(?, provider_refund_id),
+               error = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .bind(lookup?.ticketId ?? null, lookup?.refundId ?? null, holdCode, now, attempt.id)
+    : db
+        .prepare(
+          `UPDATE refund_attempts
+           SET provider_ticket_id = COALESCE(?, provider_ticket_id),
+               provider_refund_id = COALESCE(?, provider_refund_id),
+               error = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .bind(lookup?.ticketId ?? null, lookup?.refundId ?? null, holdCode, now, attempt.id)
+  await db.batch([
+    holdStatement,
+    recordEventStatement(
+      db,
+      provider,
+      { eventId: `legacy_refund_reconcile:${attempt.id}:${reason}`, eventType: 'refund.reconcile' },
+      orderId,
+      'review',
+      detail,
+      JSON.stringify({ orderId, attemptId: attempt.id, attemptKey: attempt.attemptKey, reason, lookup: lookup ?? null }),
+    ),
+  ])
   throw new ApiError(409, 'refund_reconciliation_required', message)
 }
 
@@ -1186,18 +1283,24 @@ async function settleRefundAttempt(
       .prepare(
         `UPDATE refund_attempts
          SET status = ?, provider_ticket_id = COALESCE(?, provider_ticket_id),
-             provider_refund_id = COALESCE(?, provider_refund_id), error = COALESCE(?, error), updated_at = ?
-         WHERE order_id = ? AND provider = ? AND status = 'pending'
+             provider_refund_id = COALESCE(?, provider_refund_id),
+             error = CASE WHEN ? = 'succeeded' THEN NULL WHEN error LIKE 'review:%' THEN ? ELSE COALESCE(?, error) END,
+             updated_at = ?
+         WHERE order_id = ? AND provider = ?
+           AND (status = 'pending' OR (? = 'succeeded' AND status = 'succeeded' AND error LIKE 'review:%'))
            AND (attempt_key = ? OR id = ? OR (order_id || ':' || amount_cents || ':' || COALESCE(attempt_key, id)) = ?)`,
       )
       .bind(
         input.status,
         input.ticketId ?? null,
         input.refundId ?? null,
+        input.status,
+        input.error ?? null,
         input.error ?? null,
         now,
         input.orderId,
         input.provider,
+        input.status,
         input.attemptKey,
         input.attemptKey,
         input.attemptKey,
@@ -1209,11 +1312,25 @@ async function settleRefundAttempt(
   if (input.ticketId) {
     const byTicket = await db
       .prepare(
-        `UPDATE refund_attempts SET status = ?, provider_refund_id = COALESCE(?, provider_refund_id),
-         error = COALESCE(?, error), updated_at = ?
-         WHERE order_id = ? AND provider = ? AND provider_ticket_id = ? AND status = 'pending'`,
+        `UPDATE refund_attempts
+         SET status = ?, provider_refund_id = COALESCE(?, provider_refund_id),
+             error = CASE WHEN ? = 'succeeded' THEN NULL WHEN error LIKE 'review:%' THEN ? ELSE COALESCE(?, error) END,
+             updated_at = ?
+         WHERE order_id = ? AND provider = ? AND provider_ticket_id = ?
+           AND (status = 'pending' OR (? = 'succeeded' AND status = 'succeeded' AND error LIKE 'review:%'))`,
       )
-      .bind(input.status, input.refundId ?? null, input.error ?? null, now, input.orderId, input.provider, input.ticketId)
+      .bind(
+        input.status,
+        input.refundId ?? null,
+        input.status,
+        input.error ?? null,
+        input.error ?? null,
+        now,
+        input.orderId,
+        input.provider,
+        input.ticketId,
+        input.status,
+      )
       .run()
     if (byTicket.meta.changes) return { outcome: 'matched', via: 'ticket_id' }
   }
@@ -1221,10 +1338,24 @@ async function settleRefundAttempt(
   if (input.refundId) {
     const byRefund = await db
       .prepare(
-        `UPDATE refund_attempts SET status = ?, error = COALESCE(?, error), updated_at = ?
-         WHERE order_id = ? AND provider = ? AND provider_refund_id = ? AND status = 'pending'`,
+        `UPDATE refund_attempts
+         SET status = ?,
+             error = CASE WHEN ? = 'succeeded' THEN NULL WHEN error LIKE 'review:%' THEN ? ELSE COALESCE(?, error) END,
+             updated_at = ?
+         WHERE order_id = ? AND provider = ? AND provider_refund_id = ?
+           AND (status = 'pending' OR (? = 'succeeded' AND status = 'succeeded' AND error LIKE 'review:%'))`,
       )
-      .bind(input.status, input.error ?? null, now, input.orderId, input.provider, input.refundId)
+      .bind(
+        input.status,
+        input.status,
+        input.error ?? null,
+        input.error ?? null,
+        now,
+        input.orderId,
+        input.provider,
+        input.refundId,
+        input.status,
+      )
       .run()
     if (byRefund.meta.changes) return { outcome: 'matched', via: 'refund_id' }
   }
@@ -1363,6 +1494,24 @@ async function findOrder(db: D1Database, provider: PaymentProviderId, event: Exc
   return null
 }
 
+function recordEventStatement(
+  db: D1Database,
+  provider: PaymentProviderId,
+  event: Pick<PaymentEvent, 'eventId' | 'eventType'>,
+  orderId: string | null,
+  status: EventStatus,
+  error: string | null,
+  payload: string,
+) {
+  return db
+    .prepare(
+      `INSERT INTO payment_events (id, provider, event_id, event_type, order_id, status, error, payload, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (provider, event_id) DO UPDATE SET status = excluded.status, error = excluded.error, order_id = excluded.order_id`,
+    )
+    .bind(createId('pev'), provider, event.eventId, event.eventType, orderId, status, error, payload.slice(0, 20000), nowIso())
+}
+
 async function recordEvent(
   db: D1Database,
   provider: PaymentProviderId,
@@ -1372,12 +1521,5 @@ async function recordEvent(
   error: string | null,
   payload: string,
 ) {
-  await db
-    .prepare(
-      `INSERT INTO payment_events (id, provider, event_id, event_type, order_id, status, error, payload, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (provider, event_id) DO UPDATE SET status = excluded.status, error = excluded.error, order_id = excluded.order_id`,
-    )
-    .bind(createId('pev'), provider, event.eventId, event.eventType, orderId, status, error, payload.slice(0, 20000), nowIso())
-    .run()
+  await recordEventStatement(db, provider, event, orderId, status, error, payload).run()
 }
