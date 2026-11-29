@@ -124,6 +124,100 @@ describe('读取与每日上限（SQLite）', () => {
     expect(await getSettings({ DB: brokenDb, KV: throwingKv } as unknown as Env)).toEqual(DEFAULT_SETTINGS)
   })
 
+  it('D1 查询 settings 抛错时：关键写门禁（failClosed / checkout / generations）返回 503 fail-closed，只读展示路径（/api/me）保持优雅降级', async () => {
+    const now = '2026-11-29T00:00:00.000Z'
+    const future = new Date(Date.now() + 86400_000).toISOString()
+    sqlite.prepare(`INSERT INTO users (id, email, role, status, credits, created_at) VALUES ('usr_u', 'u@example.com', 'user', 'active', 100, ?)`).run(now)
+    const token = 'buyer-fault-token'
+    sqlite.prepare(`INSERT INTO sessions (id, user_id, expires_at, created_at) VALUES (?, 'usr_u', ?, ?)`).run(await sha256Hex(token), future, now)
+
+    // 即使 KV 中缓存着 maintenance: false，failClosed 门禁也必须直读 D1，且 D1 抛错时返回 503 而非放行
+    kv.store.set('settings:v1', JSON.stringify({ maintenance: false, checkoutPaused: false }))
+    const baseDb = d1Shim(sqlite)
+    const settingsFailingDb = {
+      ...baseDb,
+      prepare(sql: string) {
+        if (/FROM\s+settings\b/i.test(sql)) {
+          return {
+            bind: () => settingsFailingDb.prepare(sql),
+            all: async () => {
+              throw new Error('D1_ERROR: settings table read failed')
+            },
+            first: async () => {
+              throw new Error('D1_ERROR: settings table read failed')
+            },
+            run: async () => {
+              throw new Error('D1_ERROR: settings table read failed')
+            },
+          }
+        }
+        return baseDb.prepare(sql)
+      },
+    } as unknown as D1Database
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      // 1) 直接调用 getSettings({ fresh: true, failClosed: true }) 在 D1 失败时抛 503 settings_unavailable
+      await expect(
+        getSettings({ DB: settingsFailingDb, KV: kv } as unknown as Env, { fresh: true, failClosed: true }),
+      ).rejects.toMatchObject({ status: 503, code: 'settings_unavailable' })
+
+      // 2) 非门禁默认读取在 KV 缺失 + D1 抛错时仍优雅降级返回默认值，不抛错
+      const emptyKv = kvShim()
+      expect(await getSettings({ DB: settingsFailingDb, KV: emptyKv } as unknown as Env)).toEqual(DEFAULT_SETTINGS)
+
+      const faultEnv = {
+        DB: settingsFailingDb,
+        KV: emptyKv,
+        APP_ENV: 'development',
+        SITE_URL: 'http://localhost',
+        PAYMENT_PROVIDER: 'mock',
+        VIDEO_PROVIDER: 'mock',
+      } as unknown as Env
+
+      // 3) 结账写入门禁 POST /api/checkout：D1 读取 settings 抛错 -> 返回 503，不建单不放行
+      const checkoutRes = await app.fetch(
+        new Request('http://localhost/api/checkout', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: 'http://localhost', cookie: `sid=${token}` },
+          body: JSON.stringify({ packageId: site.packages[0]!.id, locale: 'en' }),
+        }),
+        { ...faultEnv, KV: kv } as unknown as Env,
+      )
+      expect(checkoutRes.status).toBe(503)
+      expect(await checkoutRes.json()).toEqual({ error: 'settings_unavailable' })
+      expect((sqlite.prepare('SELECT COUNT(*) AS n FROM orders').get() as { n: number }).n).toBe(0)
+
+      // 4) AI 生成写入门禁 POST /api/generations：D1 读取 settings 抛错 -> 返回 503，不扣分不建任务
+      const genRes = await app.fetch(
+        new Request('http://localhost/api/generations', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: 'http://localhost', cookie: `sid=${token}` },
+          body: JSON.stringify({ uploadId: 'upl_1', durationId: '5s', consent: true, locale: 'en' }),
+        }),
+        { ...faultEnv, KV: kv } as unknown as Env,
+      )
+      expect(genRes.status).toBe(503)
+      expect(await genRes.json()).toEqual({ error: 'settings_unavailable' })
+      expect((sqlite.prepare('SELECT COUNT(*) AS n FROM generations').get() as { n: number }).n).toBe(0)
+
+      // 5) 只读展示路径 GET /api/me：即便 KV 为空且 D1 读取 settings 抛错，仍返回 200 并降级为默认公告，避免整站白屏
+      const meRes = await app.fetch(
+        new Request('http://localhost/api/me', {
+          headers: { cookie: `sid=${token}` },
+        }),
+        faultEnv,
+      )
+      expect(meRes.status).toBe(200)
+      expect(await meRes.json()).toMatchObject({
+        user: { id: 'usr_u' },
+        config: { notice: { maintenance: false, checkoutPaused: false } },
+      })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
   it('后台开启维护模式时 KV.put 与 KV.delete 均失败但 KV.get 仍返回旧缓存：结账路由立即返回 503 且 getSettings 绕过陈旧 KV', async () => {
     const now = '2026-11-28T00:00:00.000Z'
     const future = new Date(Date.now() + 86400_000).toISOString()

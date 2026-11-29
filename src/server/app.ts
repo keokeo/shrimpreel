@@ -49,7 +49,7 @@ import {
 import { createTakedown, isBlockedMedia, parseTakedown, type TakedownInput } from './takedown'
 import { turnstileSiteKey, verifyTurnstile } from './turnstile'
 import type { AppContext, GenerationRow, OrderRow, UploadRow, UserRow } from './types'
-import { ApiError, constantTimeEqual, createId, isCheckConstraintError, isProduction, nowIso, randomToken, sha256Hex } from './util'
+import { ApiError, cleanSecret, constantTimeEqual, createId, isCheckConstraintError, isProduction, nowIso, randomToken, sha256Hex } from './util'
 import { videoProviderIdForStyle } from './video'
 import { videoModelName } from './video/model-name'
 
@@ -294,8 +294,8 @@ app.post('/api/uploads', async (c) => {
 
 app.post('/api/generations', async (c) => {
   const user = requireUser(c)
-  // 维护模式与每日上限门禁直读权威 D1，避免多实例下 KV 写/删故障导致旧缓存掩盖开关变更
-  const settings = await getSettings(c.env, { fresh: true })
+  // 维护模式与每日上限门禁直读权威 D1；D1 异常时 fail-closed 返回 503，避免维护/上限开关被绕过
+  const settings = await getSettings(c.env, { fresh: true, failClosed: true })
   assertOpen(settings, user)
   await rateLimit(c.env.GENERATE_LIMITER, user.id)
   const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown; turnstileToken?: string }>(c)
@@ -535,8 +535,8 @@ app.post('/api/redeem', async (c) => {
 
 app.post('/api/checkout', async (c) => {
   const user = requireUser(c)
-  // 维护模式、暂停收款和收款渠道开关门禁直读权威 D1，确保 KV 写/删失败时绝不被旧缓存放行
-  const settings = await getSettings(c.env, { fresh: true })
+  // 维护模式、暂停收款和收款渠道开关门禁直读权威 D1；D1 异常时 fail-closed 返回 503，绝不回退默认放行
+  const settings = await getSettings(c.env, { fresh: true, failClosed: true })
   assertCheckoutOpen(settings, user)
   await rateLimit(c.env.AUTH_LIMITER, `checkout:${user.id}`)
   const body = await readJson<{ packageId: string; locale: string }>(c)
@@ -848,9 +848,19 @@ app.post('/api/t/visit', async (c) => {
 app.post('/api/webhooks/waffo', async (c) => {
   const raw = await c.req.text()
   const payload = await verifyWaffoWebhook(raw, c.req.header('x-waffo-signature'), waffoEnvironment(c.env))
-  // 同一商户下多个店铺共用 webhook 时，只处理本站店铺的事件（签名已验证，返回 200 让 Waffo 不再重试）
-  if (c.env.WAFFO_STORE_ID && payload.storeId !== c.env.WAFFO_STORE_ID) return c.json({ received: true, status: 'ignored' })
-  const result = await processPaymentEvent(c.env, 'waffo', normalizeWaffoEvent(payload), raw)
+  const configuredStoreId = cleanSecret(c.env.WAFFO_STORE_ID)
+  const payloadStoreId = typeof payload.storeId === 'string' && payload.storeId.trim() ? payload.storeId.trim() : null
+  // 同一商户下多个店铺共用 webhook 时：明确携带其他异店 storeId 的回调直接忽略（签名已验证，返回 200 让 Waffo 不再重试）
+  if (configuredStoreId && payloadStoreId && payloadStoreId !== configuredStoreId) {
+    return c.json({ received: true, status: 'ignored' })
+  }
+  const event = normalizeWaffoEvent(payload)
+  // 未携带 storeId（storeless）的回调：非退款失败事件仍按店铺隔离忽略；
+  // 已验签的退款失败回调（如纯 REF_ 事件）不得在路由层静默丢弃，交由 processPaymentEvent 关联或持久化为 review（orderId: null）告警
+  if (configuredStoreId && !payloadStoreId && event.kind !== 'refund_failed') {
+    return c.json({ received: true, status: 'ignored' })
+  }
+  const result = await processPaymentEvent(c.env, 'waffo', event, raw)
   return c.json({ received: true, ...result })
 })
 

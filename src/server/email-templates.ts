@@ -122,7 +122,13 @@ const ALERTS_ZH: Record<AlertKind, (p: AlertParams) => { title: string; summary:
   payment_review: (p) => ({
     title: `${p.count} 笔付款待人工核对`,
     summary: `最近 ${span(p.windowMinutes)}有 ${p.count} 个付款成功回调没有入账：找不到对应订单，或实收金额、币种、商品和订单不一致。`,
-    hint: '在“支付事件”页按状态筛选“孤儿事件”“金额/商品不符”查看原因；核实已付款就在订单页补单，否则到支付商后台退款。',
+    hint: '在“支付事件”页按状态筛选“找不到订单”“金额/商品不符”查看原因；核实已付款就在订单页补单，否则到支付商后台退款。',
+    path: '/admin/events',
+  }),
+  refund_review: (p) => ({
+    title: `${p.count} 笔退款待人工对账`,
+    summary: `最近 ${span(p.windowMinutes)}有 ${p.count} 条退款回调或遗留退款尝试无法自动匹配，系统已保留现有退款尝试原状且未重复提交（非付款未入账）。`,
+    hint: '请先在“支付事件”页按状态筛选“待人工对账”查看详情，并前往 Waffo 等支付商后台核查原始退款工单状态后再决定是否重试；若支付商后台已退款成功，请在订单页改用“仅记账”补登，切勿按付款未入账补单或盲目重复退款。',
     path: '/admin/events',
   }),
   email_failures: (p) => ({

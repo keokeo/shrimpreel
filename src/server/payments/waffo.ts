@@ -4,13 +4,39 @@ import { findPlan, site } from '#/config/site'
 import { ApiError, cleanSecret, parseJsonRecord, sha256Hex } from '../util'
 import { displayToMinor } from './amount'
 import { submitWaffoMerchantRefund } from './waffo-refund'
-import type { CheckoutInput, CheckoutResult, PaidEvent, PaidLookup, PaymentEvent, PaymentProvider, SubscriptionStatus } from './types'
+import type {
+  CheckoutInput,
+  CheckoutResult,
+  PaidEvent,
+  PaidLookup,
+  PaymentEvent,
+  PaymentProvider,
+  RefundAttemptLookupInput,
+  RefundAttemptStatus,
+  SubscriptionStatus,
+} from './types'
 import { WebhookVerificationError } from './types'
 
 // GraphQL 必须显式检查 errors；HTTP 200 也可能查询失败。
 const PAYMENTS_QUERY = `query ($ref: String!) {
   payments(filter: { orderMerchantExternalId: { eq: $ref } }, limit: 10) {
     id orderId status orderMerchantExternalId snapshotAmountDetails { total currency }
+  }
+}`
+
+// 精确查询遗留退款尝试在 Waffo 侧的真实状态：同时核对带尝试后缀与不带后缀的外部单号，避免遗漏任何历史版本的提交
+const REFUND_ATTEMPT_QUERY = `query ($ref: String!, $baseRef: String!) {
+  ticketsByAttempt: refundTickets(filter: { refundTicketMerchantExternalId: { eq: $ref } }, limit: 10) {
+    id status refundTicketMerchantExternalId
+  }
+  refundsByAttempt: refunds(filter: { refundTicketMerchantExternalId: { eq: $ref } }, limit: 10) {
+    id status orderMerchantExternalId refundTicketMerchantExternalId
+  }
+  ticketsByBase: refundTickets(filter: { refundTicketMerchantExternalId: { eq: $baseRef } }, limit: 10) {
+    id status refundTicketMerchantExternalId
+  }
+  refundsByBase: refunds(filter: { refundTicketMerchantExternalId: { eq: $baseRef } }, limit: 10) {
+    id status orderMerchantExternalId refundTicketMerchantExternalId
   }
 }`
 
@@ -60,6 +86,24 @@ export function createWaffoProvider(env: Env): PaymentProvider {
     async refund(input) {
       if (!merchantId || !privateKey) throw new ApiError(503, 'payment_not_configured', 'Waffo credentials missing')
       return submitWaffoMerchantRefund(merchantId, privateKey, input)
+    },
+    async fetchRefundAttemptStatus(input: RefundAttemptLookupInput): Promise<RefundAttemptStatus> {
+      const baseRef = `${input.orderId}:${input.amountCents}`
+      const result = await sdkCall(() =>
+        client().graphql.query<{
+          ticketsByAttempt?: unknown
+          refundsByAttempt?: unknown
+          ticketsByBase?: unknown
+          refundsByBase?: unknown
+        }>({
+          query: REFUND_ATTEMPT_QUERY,
+          variables: { ref: input.attemptKey, baseRef },
+        }),
+      )
+      if (result.errors?.length || !result.data || typeof result.data !== 'object' || Array.isArray(result.data)) {
+        throw new ApiError(502, 'payment_provider_error', 'Waffo refund lookup failed')
+      }
+      return classifyWaffoRefundAttemptStatus(result.data, input)
     },
     async fetchPaidEvent(order): Promise<PaidLookup | null> {
       const result = await sdkCall(() => client().graphql.query<{ payments?: unknown }>({ query: PAYMENTS_QUERY, variables: { ref: order.id } }))
@@ -205,10 +249,7 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         refundAmountCents: displayToMinor(data.refundedAmount ?? data.amount, currency),
         originalAmountCents: displayToMinor(data.originalChargedAmount ?? record(data.originalPayment).total, currency),
         ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id) ?? str(record(data.refundTicket).id),
-        attemptKey:
-          str(data.refundTicketMerchantExternalId) ??
-          str(record(data.ticket).refundTicketMerchantExternalId) ??
-          str(record(data.refundTicket).refundTicketMerchantExternalId),
+        attemptKey: refundAttemptKey(data),
       }
     case 'refund.failed':
     case 'refund.rejected':
@@ -222,14 +263,14 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         eventType,
         orderId,
         providerPaymentId: str(data.paymentId),
-        refundId: str(data.refundId),
+        // Waffo 退款失败回调缺失 data.refundId 时可能仅携带 REF_ 事件 ID：保留为 refundId 便于追踪对账，但下游绝不据此模糊关闭尝试
+        refundId: str(data.refundId) ?? (eventId.startsWith('REF_') ? eventId : null),
         ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id) ?? str(record(data.refundTicket).id),
-        attemptKey:
-          str(data.refundTicketMerchantExternalId) ??
-          str(record(data.ticket).refundTicketMerchantExternalId) ??
-          str(record(data.refundTicket).refundTicketMerchantExternalId),
+        attemptKey: refundAttemptKey(data),
         status,
         reason: str(data.reason) ?? str(data.failureReason) ?? str(data.message),
+        site: str(metadata.site) ?? str(record(data.productMetadata).site),
+        storeId: str(payload.storeId)?.trim() || null,
       }
     }
     default: {
@@ -293,6 +334,120 @@ function str(value: unknown) {
   return typeof value === 'string' && value ? value : typeof value === 'number' ? String(value) : null
 }
 
+function refundAttemptKey(data: Record<string, unknown>) {
+  return (
+    str(data.refundTicketMerchantExternalId) ??
+    str(data.merchantRefundOrderId) ??
+    str(record(data.ticket).refundTicketMerchantExternalId) ??
+    str(record(data.ticket).merchantRefundOrderId) ??
+    str(record(data.refundTicket).refundTicketMerchantExternalId) ??
+    str(record(data.refundTicket).merchantRefundOrderId)
+  )
+}
+
 function record(value: unknown) {
   return (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
+}
+
+const WAFFO_REFUND_SUCCEEDED = new Set(['succeeded', 'completed'])
+const WAFFO_REFUND_IN_FLIGHT = new Set(['pending', 'under_review', 'processing', 'approved', 'submitted', 'in_progress', 'created'])
+const WAFFO_REFUND_REJECTED = new Set(['rejected', 'declined'])
+const WAFFO_REFUND_FAILED = new Set(['failed', 'canceled', 'cancelled', 'expired'])
+
+export function classifyWaffoRefundAttemptStatus(
+  data: {
+    ticketsByAttempt?: unknown
+    refundsByAttempt?: unknown
+    ticketsByBase?: unknown
+    refundsByBase?: unknown
+  },
+  input: RefundAttemptLookupInput,
+): RefundAttemptStatus {
+  const baseRef = `${input.orderId}:${input.amountCents}`
+  const parseGroup = (raw: unknown, expected: string, checkOrderId: boolean) => {
+    if (!Array.isArray(raw)) return { items: [] as Array<Record<string, unknown>>, incomplete: true }
+    const items: Array<Record<string, unknown>> = []
+    let incomplete = false
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        incomplete = true
+        continue
+      }
+      const item = entry as Record<string, unknown>
+      const id = str(item.id)?.trim() ?? null
+      const status = str(item.status)?.trim() ?? null
+      const extId = str(item.refundTicketMerchantExternalId)?.trim() ?? null
+      const orderExtId = str(item.orderMerchantExternalId)?.trim() ?? null
+      if (!id || !status || !extId || extId !== expected) {
+        incomplete = true
+        continue
+      }
+      if (checkOrderId && orderExtId && orderExtId !== input.orderId) {
+        incomplete = true
+        continue
+      }
+      items.push(item)
+    }
+    return { items, incomplete }
+  }
+
+  const ticketsAttempt = parseGroup(data.ticketsByAttempt, input.attemptKey, false)
+  const refundsAttempt = parseGroup(data.refundsByAttempt, input.attemptKey, true)
+  const ticketsBase = parseGroup(data.ticketsByBase, baseRef, false)
+  const refundsBase = parseGroup(data.refundsByBase, baseRef, true)
+  const incomplete = ticketsAttempt.incomplete || refundsAttempt.incomplete || ticketsBase.incomplete || refundsBase.incomplete
+
+  const tickets = [...ticketsAttempt.items, ...ticketsBase.items]
+  const refunds = [...refundsAttempt.items, ...refundsBase.items]
+  const firstTicketId = tickets.map((t) => str(t.id)).find(Boolean) ?? input.ticketId
+  const firstRefundId = refunds.map((r) => str(r.id)).find(Boolean) ?? null
+  const norm = (value: unknown) => str(value)?.trim().toLowerCase() ?? ''
+
+  // 优先级 1：已成功（即使响应其他字段不完整，只要命中已成功记录也立即阻断重发）
+  for (const r of refunds) {
+    const st = norm(r.status)
+    if (WAFFO_REFUND_SUCCEEDED.has(st)) return { state: 'succeeded', ticketId: firstTicketId, refundId: str(r.id), rawStatus: str(r.status) }
+  }
+  for (const t of tickets) {
+    const st = norm(t.status)
+    if (WAFFO_REFUND_SUCCEEDED.has(st)) return { state: 'succeeded', ticketId: str(t.id), refundId: firstRefundId, rawStatus: str(t.status) }
+  }
+
+  // 优先级 2：查单响应缺字段/结构不完整/条目缺关键字段时严格 fail-closed，绝不降级成 not_found 或允许重发
+  if (incomplete) {
+    return { state: 'ambiguous', ticketId: firstTicketId, refundId: firstRefundId, rawStatus: 'incomplete_lookup_response' }
+  }
+
+  // 优先级 3：在途（under_review / pending / processing / approved 等）直接返回现工单，不重发
+  for (const r of refunds) {
+    const st = norm(r.status)
+    if (WAFFO_REFUND_IN_FLIGHT.has(st)) return { state: 'pending', ticketId: firstTicketId, refundId: str(r.id), rawStatus: str(r.status) }
+  }
+  for (const t of tickets) {
+    const st = norm(t.status)
+    if (WAFFO_REFUND_IN_FLIGHT.has(st)) return { state: 'pending', ticketId: str(t.id), refundId: firstRefundId, rawStatus: str(t.status) }
+  }
+
+  const all = [...refunds, ...tickets]
+  if (!all.length) {
+    // 本地已经记录过 provider_ticket_id 但 GraphQL 按外部单号查不到：不能当作未建单，交人工对账
+    if (input.ticketId) return { state: 'ambiguous', ticketId: input.ticketId, refundId: null, rawStatus: 'local_ticket_missing_at_provider' }
+    return { state: 'not_found', ticketId: null, refundId: null, rawStatus: null }
+  }
+
+  // 本地已记录工单号但返回列表不含该工单：不能凭其他工单的失败记录判定本地工单失败，转人工对账
+  if (input.ticketId && !tickets.some((t) => str(t.id) === input.ticketId)) {
+    return { state: 'ambiguous', ticketId: input.ticketId, refundId: firstRefundId, rawStatus: 'local_ticket_missing_at_provider' }
+  }
+
+  // 存在任何未识别状态时 fail-closed 转人工，绝不盲目判定失败
+  for (const item of all) {
+    const st = norm(item.status)
+    if (!WAFFO_REFUND_FAILED.has(st) && !WAFFO_REFUND_REJECTED.has(st)) {
+      return { state: 'ambiguous', ticketId: firstTicketId, refundId: firstRefundId, rawStatus: str(item.status) }
+    }
+  }
+  const hasRejected = all.some((item) => WAFFO_REFUND_REJECTED.has(norm(item.status)))
+  const rawStatus = str(all[0]?.status)
+  return { state: hasRejected ? 'rejected' : 'failed', ticketId: firstTicketId, refundId: firstRefundId, rawStatus }
 }

@@ -33,6 +33,8 @@ export const ALERT_RULES = {
   payment_webhook: { windowMinutes: 24 * 60, min: 1 },
   // 最近 24 小时有付了款但没入账的回调：找不到订单（orphan），或金额、币种、商品和订单对不上（mismatch，订单补单或退款后不再计入）
   payment_review: { windowMinutes: 24 * 60, min: 1 },
+  // 最近 24 小时有待人工对账的退款回调或遗留退款尝试（review）：不与付款未入账混报，避免误导运营去补单或重复退款
+  refund_review: { windowMinutes: 24 * 60, min: 1 },
   // 最近 6 小时创建的邮件（不含告警邮件）里最终失败、或重试 ≥ 3 次仍未发出的 ≥ 3 封（完整重试约 3.3 小时）
   email_failures: { windowMinutes: 6 * 60, min: 3 },
   // D1 每日备份当天连续失败 3 次（src/server/backup.ts 直接发，不经 evaluateHealth）
@@ -51,6 +53,7 @@ export interface HealthStats {
   backlog: number
   webhookFailures: { count: number; latest: string | null }
   paymentReview: { count: number; latest: string | null }
+  refundReview: { count: number; latest: string | null }
   emailFailures: number
   // 视频服务商余额；本次没查（每小时一次）、mock 或查不到时为 null
   providerBalance: VideoBalance | null
@@ -81,6 +84,8 @@ export function evaluateHealth(stats: HealthStats): Alert[] {
   if (webhooks.count >= ALERT_RULES.payment_webhook.min) alerts.push(alert('payment_webhook', webhooks.count, { detail: webhooks.latest }))
   const review = stats.paymentReview
   if (review.count >= ALERT_RULES.payment_review.min) alerts.push(alert('payment_review', review.count, { detail: review.latest }))
+  const refundReview = stats.refundReview
+  if (refundReview.count >= ALERT_RULES.refund_review.min) alerts.push(alert('refund_review', refundReview.count, { detail: refundReview.latest }))
   if (stats.emailFailures >= ALERT_RULES.email_failures.min) alerts.push(alert('email_failures', stats.emailFailures))
   return alerts
 }
@@ -116,8 +121,10 @@ export async function collectHealthStats(env: Env, now: number, since?: string):
   const accountCodes = PROVIDER_ACCOUNT_ERRORS.map(() => '?').join(', ')
   const reviewWhere = `e.status IN ('orphan', 'mismatch') AND e.created_at >= ?
     AND (e.status = 'orphan' OR NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = e.order_id AND o.status IN ('paid', 'refunded')))`
+  const refundReviewWhere = `e.status = 'review' AND e.created_at >= ?`
   const providerBalance = await checkProviderBalance(env, now)
-  const [finished, topErrors, deadLetters, accountErrors, backlog, webhooks, latestWebhook, reviews, latestReview, emails] = await db.batch([
+  const [finished, topErrors, deadLetters, accountErrors, backlog, webhooks, latestWebhook, reviews, latestReview, refundReviews, latestRefundReview, emails] =
+    await db.batch([
     db
       .prepare(
         `SELECT COUNT(*) AS finished, COALESCE(SUM(status = 'failed'), 0) AS failed FROM generations
@@ -156,6 +163,13 @@ export async function collectHealthStats(env: Env, now: number, since?: string):
          ORDER BY e.created_at DESC LIMIT 1`,
       )
       .bind(start('payment_review')),
+    db.prepare(`SELECT COUNT(*) AS n FROM payment_events e WHERE ${refundReviewWhere}`).bind(start('refund_review')),
+    db
+      .prepare(
+        `SELECT e.provider, e.event_type, e.status, e.order_id, e.error FROM payment_events e WHERE ${refundReviewWhere}
+         ORDER BY e.created_at DESC LIMIT 1`,
+      )
+      .bind(start('refund_review')),
     db
       .prepare(
         `SELECT COUNT(*) AS n FROM email_outbox WHERE created_at >= ? AND template != 'admin_alert'
@@ -174,6 +188,11 @@ export async function collectHealthStats(env: Env, now: number, since?: string):
   const review = latestReview?.results[0] as
     | { provider: string; event_type: string; status: string; order_id: string | null; error: string | null }
     | undefined
+  const refundReview = latestRefundReview?.results[0] as
+    | { provider: string; event_type: string; status: string; order_id: string | null; error: string | null }
+    | undefined
+  const formatEvent = (row: { provider: string; event_type: string; status: string; order_id: string | null; error: string | null } | undefined) =>
+    row ? `${row.provider} ${row.event_type} ${row.status}${row.order_id ? ` ${row.order_id}` : ''}: ${row.error ?? ''}`.slice(0, 300) : null
   return {
     generations: {
       finished: Number(generations?.finished ?? 0),
@@ -189,9 +208,11 @@ export async function collectHealthStats(env: Env, now: number, since?: string):
     },
     paymentReview: {
       count: n(reviews),
-      latest: review
-        ? `${review.provider} ${review.event_type} ${review.status}${review.order_id ? ` ${review.order_id}` : ''}: ${review.error ?? ''}`.slice(0, 300)
-        : null,
+      latest: formatEvent(review),
+    },
+    refundReview: {
+      count: n(refundReviews),
+      latest: formatEvent(refundReview),
     },
     emailFailures: n(emails),
     providerBalance,

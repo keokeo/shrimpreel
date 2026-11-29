@@ -68,9 +68,9 @@ adminRoutes.get('/stats', async (c) => {
       .bind(since30d),
     db.prepare('SELECT status, COUNT(*) AS n FROM generations GROUP BY status'),
     db.prepare(`SELECT COUNT(*) AS n FROM contact_messages WHERE status = 'open'`),
-    // 待处理：处理失败、找不到订单，以及金额/商品不符且订单还没补单或退款的付款事件
+    // 待处理：处理失败、找不到订单、无法精确关联的退款回调（review），以及金额/商品不符且订单还没补单或退款的付款事件
     db.prepare(
-      `SELECT COUNT(*) AS n FROM payment_events e WHERE e.status IN ('failed', 'orphan')
+      `SELECT COUNT(*) AS n FROM payment_events e WHERE e.status IN ('failed', 'orphan', 'review')
        OR (e.status = 'mismatch' AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = e.order_id AND o.status IN ('paid', 'refunded')))`,
     ),
     db

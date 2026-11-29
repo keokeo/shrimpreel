@@ -73,6 +73,8 @@ export type PaymentEvent =
       attemptKey?: string | null // 支付商回传的外部退款单号（如 Waffo refundTicketMerchantExternalId）
       status: 'failed' | 'rejected'
       reason: string | null
+      site?: string | null // 下单站点（metadata.site），多个站共用商户号时区分别站的事件
+      storeId?: string | null // 支付商店铺 ID（如 Waffo payload.storeId），用于判定是否为当前店铺作用域事件
     }
   | { kind: 'failed'; eventId: string; eventType: string; orderId: string | null }
   | {
@@ -108,6 +110,21 @@ export interface RefundRequest {
   reason: string
   // 本次退款尝试的标识（refund_attempts.id 或尝试序号）：进行中退款的网络重试保持不变，前一次异步失败后再试必须更换
   attemptKey?: string | number
+}
+
+export interface RefundAttemptLookupInput {
+  orderId: string
+  providerPaymentId: string
+  amountCents: number
+  attemptKey: string
+  ticketId: string | null
+}
+
+export interface RefundAttemptStatus {
+  state: 'not_found' | 'pending' | 'succeeded' | 'failed' | 'rejected' | 'ambiguous'
+  ticketId: string | null
+  refundId: string | null
+  rawStatus: string | null
 }
 
 export interface RefundRequestResult {
@@ -156,6 +173,8 @@ export interface PaymentProvider {
   id: PaymentProviderId
   createCheckout(input: CheckoutInput): Promise<CheckoutResult>
   refund?(input: RefundRequest): Promise<RefundRequestResult>
+  // 精确查询单笔退款尝试在支付商侧的真实状态（用于 0023 遗留 NULL-key 在途尝试，先查状态再决定是否可安全新建尝试，绝不盲目换幂等头重发 POST）
+  fetchRefundAttemptStatus?(input: RefundAttemptLookupInput): Promise<RefundAttemptStatus>
   // 向支付商查这笔订单是否已付款成功；只在支付商明确返回成功时给出 paid 事件，其他情况（未付、失败、处理中）返回 null。
   // 失败不落库：收银台里换卡重试仍可能成功，订单保持 pending，交给 webhook 或 24 小时超时取消
   fetchPaidEvent?(order: ReconcileOrder): Promise<PaidLookup | null>

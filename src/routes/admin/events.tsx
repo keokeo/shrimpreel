@@ -17,7 +17,7 @@ type EventRow = {
   created_at: string
 }
 
-// 支付 webhook 记录：failed / orphan / mismatch 的事件需要对照支付商后台人工补单或退款
+// 支付 webhook 记录：failed / orphan / mismatch 为付款异常；review 为退款待人工对账
 function AdminEvents() {
   const [status, setStatus] = useState('')
   const [page, setPage] = useState(1)
@@ -26,7 +26,9 @@ function AdminEvents() {
 
   return (
     <AdminPage title="支付事件">
-      <p className="text-sm text-muted">每个 webhook 事件按 (支付商, 事件 ID) 去重。处理失败、找不到订单或金额/商品与订单不符的付款都没有入账，请到支付商后台核对：确认已足额收款后在「订单」页补单，否则在支付商后台退款。</p>
+      <p className="text-sm text-muted">
+        每个 webhook 事件按 (支付商, 事件 ID) 去重。付款异常（失败、找不到订单、金额/商品不符）均未入账，请到支付商后台核对：确认已足额收款后在「订单」页补单，否则在支付商后台退款。「待人工对账」属于退款回调或遗留退款尝试无法自动匹配（非付款未入账）：请先前往 Waffo 等支付商后台核查原始退款工单状态后再决定是否重试，若支付商后台已退款成功请改用「仅记账」补登。
+      </p>
       <FilterSelect
         label="状态"
         value={status}
@@ -41,6 +43,7 @@ function AdminEvents() {
           ['failed', '失败'],
           ['orphan', '找不到订单'],
           ['mismatch', '金额/商品不符'],
+          ['review', '待人工对账'],
         ]}
       />
       <LoadState loading={loading && !data} error={error} empty={!!data && !rows.length} />

@@ -11,19 +11,28 @@ export const WAFFO_REFUND_TIMEOUT_MS = 20_000
 // Waffo 商户退款工单外部单号：带本次尝试标识，webhook 回调带回 refundTicketMerchantExternalId 供精确关联
 export function waffoRefundExternalId(orderId: string, amountCents: number, attemptKey?: string | number | null) {
   const attempt = attemptKey != null && String(attemptKey).trim() !== '' ? String(attemptKey).trim() : null
-  if (!attempt) return `${orderId}:${amountCents}`
-  const prefix = `${orderId}:${amountCents}:`
+  const base = `${orderId}:${amountCents}`
+  if (!attempt || attempt === base) return base
+  const prefix = `${base}:`
   return attempt.startsWith(prefix) ? attempt : `${prefix}${attempt}`
+}
+
+// 统一规范的幂等哈希明文格式：由商户、支付单号、币种与外部单号唯一推导，不在传输层静默切换算法
+export function waffoRefundIdempotencySource(
+  merchantId: string,
+  input: Pick<RefundRequest, 'orderId' | 'providerPaymentId' | 'amountCents' | 'currency' | 'attemptKey'>,
+) {
+  const externalId = waffoRefundExternalId(input.orderId, input.amountCents, input.attemptKey)
+  return `waffo-refund:${merchantId}:${input.providerPaymentId}:${input.currency}:${externalId}`
 }
 
 export async function submitWaffoMerchantRefund(merchantId: string, privateKey: string, input: RefundRequest): Promise<RefundRequestResult> {
   // 幂等键和外部单号由订单、支付、金额与本次退款尝试标识共同推出：
   // - 同一笔进行中退款的网络超时、跨分钟重试复用同一 attemptKey，命中同一个键，不会建出第二张退款单；
-  // - 已受理的退款工单若异步终结为失败/被拒，新一次同金额尝试携带新的 attemptKey，避免 Waffo 重放旧工单的 2xx 响应而锁死
+  // - 已受理的退款工单若异步终结为失败/被拒，新一次同金额尝试携带新的 attemptKey，避免 Waffo 重放旧工单的 2xx 响应而锁死；
+  // - 0023 迁移前遗留 NULL-key 尝试由上层先查支付商状态或转人工对账，传输层绝不静默切换/重算幂等头重复 POST
   const externalId = waffoRefundExternalId(input.orderId, input.amountCents, input.attemptKey)
-  const idempotencyKey = await sha256Hex(
-    `waffo-refund:${merchantId}:${input.providerPaymentId}:${input.currency}:${externalId}`,
-  )
+  const idempotencyKey = await sha256Hex(waffoRefundIdempotencySource(merchantId, input))
   const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
     paymentId: input.providerPaymentId,
     reason: input.reason,
