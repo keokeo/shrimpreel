@@ -17,20 +17,7 @@ export function waffoRefundExternalId(orderId: string, amountCents: number, atte
   return attempt.startsWith(prefix) ? attempt : `${prefix}${attempt}`
 }
 
-// 0023 迁移前的旧幂等哈希明文格式：旧站在已有在途退款工单时升级 0023，历史行未填新 attempt_key 或沿用旧格式键，
-// 重试时必须回退到此哈希算法，保证发往 Waffo 的 X-Idempotency-Key 与升级前完全一致，避免幂等键漂移引发双退
-export function waffoRefundLegacyIdempotencySource(
-  merchantId: string,
-  input: Pick<RefundRequest, 'orderId' | 'providerPaymentId' | 'amountCents' | 'currency' | 'attemptKey'>,
-) {
-  const raw = input.attemptKey != null && String(input.attemptKey).trim() !== '' ? String(input.attemptKey).trim() : null
-  const base = `${input.orderId}:${input.amountCents}`
-  const prefix = `${base}:`
-  const attempt = !raw || raw === base ? null : raw.startsWith(prefix) ? raw.slice(prefix.length) : raw
-  return `waffo-refund:${merchantId}:${input.orderId}:${input.providerPaymentId}:${input.amountCents}:${input.currency}${attempt ? `:${attempt}` : ''}`
-}
-
-// 0023 新版幂等哈希明文格式：新工单直接使用带 <orderId>:<amountCents>:<attemptId> 前缀的外部单号推导
+// 统一规范的幂等哈希明文格式：由商户、支付单号、币种与外部单号唯一推导，不在传输层静默切换算法
 export function waffoRefundIdempotencySource(
   merchantId: string,
   input: Pick<RefundRequest, 'orderId' | 'providerPaymentId' | 'amountCents' | 'currency' | 'attemptKey'>,
@@ -43,14 +30,9 @@ export async function submitWaffoMerchantRefund(merchantId: string, privateKey: 
   // 幂等键和外部单号由订单、支付、金额与本次退款尝试标识共同推出：
   // - 同一笔进行中退款的网络超时、跨分钟重试复用同一 attemptKey，命中同一个键，不会建出第二张退款单；
   // - 已受理的退款工单若异步终结为失败/被拒，新一次同金额尝试携带新的 attemptKey，避免 Waffo 重放旧工单的 2xx 响应而锁死；
-  // - 兼容 0023 迁移前的历史在途工单：当 legacyIdempotency=true 或 attemptKey 为空/未带新前缀时回退旧幂等哈希算法
-  const rawAttempt = input.attemptKey != null && String(input.attemptKey).trim() !== '' ? String(input.attemptKey).trim() : null
-  const prefix = `${input.orderId}:${input.amountCents}:`
-  const externalId = waffoRefundExternalId(input.orderId, input.amountCents, rawAttempt)
-  const useLegacyHash = input.legacyIdempotency ?? (!rawAttempt || !rawAttempt.startsWith(prefix))
-  const idempotencyKey = await sha256Hex(
-    useLegacyHash ? waffoRefundLegacyIdempotencySource(merchantId, input) : waffoRefundIdempotencySource(merchantId, input),
-  )
+  // - 0023 迁移前遗留 NULL-key 尝试由上层先查支付商状态或转人工对账，传输层绝不静默切换/重算幂等头重复 POST
+  const externalId = waffoRefundExternalId(input.orderId, input.amountCents, input.attemptKey)
+  const idempotencyKey = await sha256Hex(waffoRefundIdempotencySource(merchantId, input))
   const { ticket } = await signedPost<{ ticket?: { id?: string; status?: string } }>(merchantId, importSigningKey(privateKey), REFUND_PATH, {
     paymentId: input.providerPaymentId,
     reason: input.reason,

@@ -17,7 +17,7 @@ import type {
   SubscriptionEvent,
 } from './payments/types'
 import type { OrderRow, SubscriptionRow } from './types'
-import { ApiError, createId, isCheckConstraintError, isUniqueConstraintError, nowIso, parseJsonRecord, sha256Hex } from './util'
+import { ApiError, cleanSecret, createId, isCheckConstraintError, isUniqueConstraintError, nowIso, parseJsonRecord, sha256Hex } from './util'
 
 // orphan：paid 事件找不到本站订单；mismatch：paid 事件和订单的金额、币种或商品对不上，没有入账；
 // review：退款失败回调缺失外部单号/工单 ID 无法精确关联到退款尝试，保留现有尝试原状并转入待人工对账。
@@ -90,11 +90,47 @@ async function applyEvent(env: Env, provider: PaymentProviderId, event: PaymentE
 
   const order = await findOrder(db, provider, event)
   if (!order) {
-    // 退款、失败事件找不到订单不影响用户；付了款却找不到订单要人工核对。metadata 标明是别的站下的单就忽略
-    if (event.kind !== 'paid') return { status: 'ignored', orderId: null, note: 'order not found' }
-    if (event.site && normalizeHostname(event.site) !== normalizeHostname(site.domain)) {
+    // metadata 标明是别的站下的单就忽略
+    if ('site' in event && event.site && normalizeHostname(event.site) !== normalizeHostname(site.domain)) {
       return { status: 'ignored', orderId: null, note: `order of another site: ${event.site}` }
     }
+    if (event.kind === 'refund_failed') {
+      const configuredStoreId = provider === 'waffo' ? cleanSecret(env.WAFFO_STORE_ID) || null : null
+      if (configuredStoreId && event.storeId && event.storeId !== configuredStoreId) {
+        return { status: 'ignored', orderId: null, note: `order of another store: ${event.storeId}` }
+      }
+      // 已验签且属于当前店铺（或缺失订单号与支付单号的纯 REF_ 退款失败回调）：
+      // 不能静默忽略，持久化为 review（orderId: null）并触发退款待人工对账告警
+      const storeScoped = Boolean(configuredStoreId && event.storeId === configuredStoreId)
+      const unlinkedRefundFailure =
+        !event.orderId && !event.providerPaymentId && Boolean(event.refundId || event.ticketId || event.attemptKey || event.eventId.startsWith('REF_'))
+      if (storeScoped || unlinkedRefundFailure) {
+        const detail = [
+          'unmatched refund_failed: order not found, manual reconciliation required',
+          event.refundId ? `refundId=${event.refundId}` : null,
+          event.ticketId ? `ticketId=${event.ticketId}` : null,
+          event.attemptKey ? `attemptKey=${event.attemptKey}` : null,
+          event.storeId ? `storeId=${event.storeId}` : null,
+          event.reason ? `reason=${event.reason}` : null,
+        ]
+          .filter(Boolean)
+          .join('; ')
+        console.warn('[orders] unmatched refund_failed callback without order, manual reconciliation required', {
+          provider,
+          orderId: null,
+          eventId: event.eventId,
+          eventType: event.eventType,
+          storeId: event.storeId ?? null,
+          refundId: event.refundId,
+          ticketId: event.ticketId,
+          attemptKey: event.attemptKey ?? null,
+        })
+        return { status: 'review', orderId: null, note: detail }
+      }
+      return { status: 'ignored', orderId: null, note: 'order not found' }
+    }
+    // 其它退款、失败事件找不到订单不影响用户；付了款却找不到订单要人工核对
+    if (event.kind !== 'paid') return { status: 'ignored', orderId: null, note: 'order not found' }
     return { status: 'orphan', orderId: null, note: 'order not found' }
   }
 
@@ -866,7 +902,10 @@ async function batchWithOptional(db: D1Database, statements: D1PreparedStatement
 }
 
 // 向支付商发起退款并持久化本次尝试：
-// - 进行中（pending）的同金额退款在网络超时/5xx 重试时复用同一 attempt.attemptKey（相同幂等键与外部单号）；
+// - 进行中（pending）的规范 0023 同金额退款在网络超时/5xx 重试时复用同一 attempt.attemptKey（相同幂等键与外部单号）；
+// - 0023 迁移前已存在且 attempt_key 为 NULL（或未带规范前缀）的遗留在途尝试存在幂等头版本歧义，
+//   绝不盲目切换/重算幂等头重发 POST：先向支付商做精确状态查询（如支持），确认已终结失败或未建单后才关闭旧行并新建 0023 尝试，
+//   仍在处理中则同步返回现工单，已成功或状态不明/不支持查询时记录 review 告警并转人工对账；
 // - 一旦同步返回或异步 webhook 按 attempt_key / ticket_id 精确终结为 failed/rejected，该尝试关闭，
 //   下次同金额退款新建 attempt 与新 attemptKey，避免重放旧 2xx，也不误伤同订单其他进行中的退款尝试
 export async function requestProviderRefund(
@@ -876,12 +915,25 @@ export async function requestProviderRefund(
   input: { providerPaymentId: string; amountCents: number; fullAmount: boolean; currency: string; reason: string },
 ): Promise<RefundRequestResult & { attemptId: string; attemptKey: string }> {
   if (!provider.refund) throw new ApiError(409, 'refund_unsupported')
-  const attempt = await acquireRefundAttempt(db, {
+  let attempt = await acquireRefundAttempt(db, {
     orderId: order.id,
     provider: provider.id,
     amountCents: input.amountCents,
     currency: input.currency,
   })
+  if (attempt.ambiguousLegacy) {
+    const resolved = await resolveLegacyRefundAttempt(db, order, provider, input, attempt)
+    if (resolved.kind === 'in_flight') return resolved.result
+    attempt = await acquireRefundAttempt(db, {
+      orderId: order.id,
+      provider: provider.id,
+      amountCents: input.amountCents,
+      currency: input.currency,
+    })
+    if (attempt.ambiguousLegacy) {
+      await recordLegacyRefundReview(db, provider.id, order.id, attempt, 'ambiguous_after_close', '遗留退款尝试仍存在歧义，请前往支付商后台核查后再决定是否重试')
+    }
+  }
   const result = await provider.refund({
     orderId: order.id,
     packageId: order.package_id,
@@ -891,7 +943,6 @@ export async function requestProviderRefund(
     currency: input.currency,
     reason: input.reason,
     attemptKey: attempt.attemptKey,
-    ...(attempt.legacyIdempotency ? { legacyIdempotency: true } : {}),
   })
   const normalizedStatus = result.status.trim().toLowerCase()
   const finalStatus =
@@ -908,27 +959,185 @@ export async function requestProviderRefund(
   return { ...result, attemptId: attempt.id, attemptKey: attempt.attemptKey }
 }
 
+type AcquiredRefundAttempt = {
+  id: string
+  attemptKey: string
+  ticketId: string | null
+  refundId: string | null
+  ambiguousLegacy: boolean
+}
+
+async function resolveLegacyRefundAttempt(
+  db: D1Database,
+  order: Pick<OrderRow, 'id' | 'package_id'>,
+  provider: PaymentProvider,
+  input: { providerPaymentId: string; amountCents: number; currency: string },
+  attempt: AcquiredRefundAttempt,
+): Promise<{ kind: 'in_flight'; result: RefundRequestResult & { attemptId: string; attemptKey: string } } | { kind: 'closed' }> {
+  if (!provider.fetchRefundAttemptStatus) {
+    return await recordLegacyRefundReview(
+      db,
+      provider.id,
+      order.id,
+      attempt,
+      'lookup_unsupported',
+      `存在 0023 迁移前遗留在途退款尝试（${attempt.attemptKey}），且支付商不支持精确查单；请先前往支付商后台核查原始退款工单状态后再决定是否重试`,
+    )
+  }
+  const lookup = await provider.fetchRefundAttemptStatus!({
+    orderId: order.id,
+    providerPaymentId: input.providerPaymentId,
+    amountCents: input.amountCents,
+    attemptKey: attempt.attemptKey,
+    ticketId: attempt.ticketId,
+  })
+  const now = nowIso()
+  if (lookup.state === 'pending') {
+    // 支付商确认原始工单仍在处理中：同步回写工单/退款号（保持 attempt_key 原状，确保后续误点重试仍走查单而不漂移 POST）
+    await db
+      .prepare(
+        `UPDATE refund_attempts
+         SET provider_ticket_id = COALESCE(?, provider_ticket_id),
+             provider_refund_id = COALESCE(?, provider_refund_id),
+             updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(lookup.ticketId ?? null, lookup.refundId ?? null, now, attempt.id)
+      .run()
+    return {
+      kind: 'in_flight',
+      result: {
+        refundId: lookup.refundId ?? attempt.refundId,
+        ticketId: lookup.ticketId ?? attempt.ticketId,
+        status: lookup.rawStatus ?? 'pending',
+        attemptId: attempt.id,
+        attemptKey: attempt.attemptKey,
+      },
+    }
+  }
+  if (lookup.state === 'succeeded') {
+    await db
+      .prepare(
+        `UPDATE refund_attempts
+         SET status = 'succeeded',
+             provider_ticket_id = COALESCE(?, provider_ticket_id),
+             provider_refund_id = COALESCE(?, provider_refund_id),
+             updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(lookup.ticketId ?? null, lookup.refundId ?? null, now, attempt.id)
+      .run()
+    const refs = [lookup.refundId ? `refundId=${lookup.refundId}` : null, lookup.ticketId ? `ticketId=${lookup.ticketId}` : null]
+      .filter(Boolean)
+      .join(', ')
+    return await recordLegacyRefundReview(
+      db,
+      provider.id,
+      order.id,
+      attempt,
+      'succeeded',
+      `支付商后台显示遗留退款尝试（${attempt.attemptKey}${refs ? `, ${refs}` : ''}）已退款成功，系统已阻止重复提交；请前往支付商后台核查，如回调遗漏请改用“仅记账”补登`,
+      lookup,
+    )
+  }
+  if (lookup.state === 'failed' || lookup.state === 'rejected') {
+    await db
+      .prepare(
+        `UPDATE refund_attempts
+         SET status = ?,
+             provider_ticket_id = COALESCE(?, provider_ticket_id),
+             provider_refund_id = COALESCE(?, provider_refund_id),
+             error = COALESCE(error, ?),
+             updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(lookup.state, lookup.ticketId ?? null, lookup.refundId ?? null, `legacy_attempt_${lookup.state}_at_provider`, now, attempt.id)
+      .run()
+    return { kind: 'closed' }
+  }
+  if (lookup.state === 'not_found') {
+    // 支付商精确查询确认带后缀与不带后缀的外部单号均无工单或退款记录：关闭遗留行，改用全新 0023 尝试与规范幂等键发起
+    await db
+      .prepare(
+        `UPDATE refund_attempts
+         SET status = 'failed', error = COALESCE(error, 'legacy_attempt_not_found_at_provider'), updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(now, attempt.id)
+      .run()
+    return { kind: 'closed' }
+  }
+  return await recordLegacyRefundReview(
+    db,
+    provider.id,
+    order.id,
+    attempt,
+    'ambiguous',
+    `遗留退款尝试（${attempt.attemptKey}）在支付商侧状态不明确（${lookup.rawStatus ?? 'unknown'}），系统已阻止重复提交；请先前往支付商（如 Waffo）后台核查原始退款工单状态后再决定是否重试`,
+    lookup,
+  )
+}
+
+async function recordLegacyRefundReview(
+  db: D1Database,
+  provider: PaymentProviderId,
+  orderId: string,
+  attempt: AcquiredRefundAttempt,
+  reason: string,
+  message: string,
+  lookup?: { state: string; ticketId: string | null; refundId: string | null; rawStatus: string | null },
+): Promise<never> {
+  const detail = [
+    `ambiguous legacy refund attempt (${reason}): manual reconciliation required`,
+    `attemptId=${attempt.id}`,
+    `attemptKey=${attempt.attemptKey}`,
+    lookup?.ticketId ?? attempt.ticketId ? `ticketId=${lookup?.ticketId ?? attempt.ticketId}` : null,
+    lookup?.refundId ?? attempt.refundId ? `refundId=${lookup?.refundId ?? attempt.refundId}` : null,
+    lookup?.rawStatus ? `providerStatus=${lookup.rawStatus}` : null,
+  ]
+    .filter(Boolean)
+    .join('; ')
+  console.warn('[orders] ambiguous legacy refund attempt requires manual reconciliation', {
+    provider,
+    orderId,
+    attemptId: attempt.id,
+    attemptKey: attempt.attemptKey,
+    reason,
+    lookup: lookup ?? null,
+  })
+  await recordEvent(
+    db,
+    provider,
+    { eventId: `legacy_refund_reconcile:${attempt.id}:${reason}`, eventType: 'refund.reconcile' },
+    orderId,
+    'review',
+    detail,
+    JSON.stringify({ orderId, attemptId: attempt.id, attemptKey: attempt.attemptKey, reason, lookup: lookup ?? null }),
+  )
+  throw new ApiError(409, 'refund_reconciliation_required', message)
+}
+
 async function acquireRefundAttempt(
   db: D1Database,
   input: { orderId: string; provider: string; amountCents: number; currency: string },
-): Promise<{ id: string; attemptKey: string; legacyIdempotency: boolean }> {
+): Promise<AcquiredRefundAttempt> {
   const prefix = `${input.orderId}:${input.amountCents}:`
   const findPending = async () => {
     const row = await db
       .prepare(
-        `SELECT id, attempt_key FROM refund_attempts
+        `SELECT id, attempt_key, provider_ticket_id, provider_refund_id FROM refund_attempts
          WHERE order_id = ? AND provider = ? AND amount_cents = ? AND currency = ? AND status = 'pending'
          ORDER BY created_at DESC LIMIT 1`,
       )
       .bind(input.orderId, input.provider, input.amountCents, input.currency)
-      .first<{ id: string; attempt_key: string | null }>()
+      .first<{ id: string; attempt_key: string | null; provider_ticket_id: string | null; provider_refund_id: string | null }>()
     if (!row) return null
     const storedKey = row.attempt_key?.trim() || null
     // 0023 迁移前已入库的在途退款工单（attempt_key 为 NULL 或沿用未带 <orderId>:<amountCents>: 前缀的旧格式）
-    // 重试时必须回退旧幂等哈希，确保与升级前发往 Waffo 的 X-Idempotency-Key 一致，避免双退
-    const legacyIdempotency = !storedKey || !storedKey.startsWith(prefix)
+    // 可能曾由旧版或主干以不同幂等头提交过，标记为 ambiguousLegacy，交由上层先查支付商状态或转人工对账，绝不盲目重发 POST
+    const ambiguousLegacy = !storedKey || !storedKey.startsWith(prefix)
     const attemptKey = storedKey ? (storedKey.startsWith(prefix) ? storedKey : `${prefix}${storedKey}`) : `${prefix}${row.id}`
-    return { id: row.id, attemptKey, legacyIdempotency }
+    return { id: row.id, attemptKey, ticketId: row.provider_ticket_id, refundId: row.provider_refund_id, ambiguousLegacy }
   }
   const existing = await findPending()
   if (existing) return existing
@@ -943,7 +1152,7 @@ async function acquireRefundAttempt(
       )
       .bind(id, input.orderId, input.provider, input.amountCents, input.currency, attemptKey, now, now)
       .run()
-    return { id, attemptKey, legacyIdempotency: false }
+    return { id, attemptKey, ticketId: null, refundId: null, ambiguousLegacy: false }
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error
     const raced = await findPending()
@@ -1157,7 +1366,7 @@ async function findOrder(db: D1Database, provider: PaymentProviderId, event: Exc
 async function recordEvent(
   db: D1Database,
   provider: PaymentProviderId,
-  event: PaymentEvent,
+  event: Pick<PaymentEvent, 'eventId' | 'eventType'>,
   orderId: string | null,
   status: EventStatus,
   error: string | null,

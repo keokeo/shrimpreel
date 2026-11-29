@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { site } from '#/config/site'
+import { en } from '#/content/en'
+import { zh } from '#/content/zh'
 import { alertBucket, evaluateHealth, notifyAlertChat, type Alert, type HealthStats } from '#/server/alerts'
-import { renderEmail } from '#/server/email-templates'
+import { alertChatText, renderEmail } from '#/server/email-templates'
 import { kvShim } from './d1-sqlite'
 
 function stats(overrides: Partial<HealthStats> = {}): HealthStats {
@@ -12,6 +15,7 @@ function stats(overrides: Partial<HealthStats> = {}): HealthStats {
     backlog: 0,
     webhookFailures: { count: 0, latest: null },
     paymentReview: { count: 0, latest: null },
+    refundReview: { count: 0, latest: null },
     emailFailures: 2,
     providerBalance: null,
     ...overrides,
@@ -78,6 +82,51 @@ describe('admin_alert 邮件', () => {
     const webhook = renderEmail('admin_alert', { kind: 'payment_webhook', count: 1, total: null, windowMinutes: 1440, detail: null }, ctx)
     expect(webhook.text).toContain('https://example.test/admin/events')
     expect(webhook.text).not.toContain('详情')
+  })
+
+  it('P2-3: 退款待人工对账告警与付款未入账告警文案明确区分，引导先去 Waffo 后台核查原始退款工单状态后再决定是否重试（en/zh 一致）', () => {
+    const ctx = { siteUrl: 'https://example.test/', locale: 'en' }
+    const refundAlert: Alert = {
+      kind: 'refund_review',
+      count: 1,
+      total: null,
+      windowMinutes: 1440,
+      detail: 'waffo refund.failed review: unmatched refund_failed; refundId=REF_1',
+    }
+    const refundMail = renderEmail('admin_alert', refundAlert, ctx)
+    expect(refundMail.subject).toBe(`[${site.brandName}] 告警：1 笔退款待人工对账`)
+    expect(refundMail.text).toContain('退款待人工对账')
+    expect(refundMail.text).not.toContain('付款成功回调没有入账')
+    expect(refundMail.text).toContain('Waffo')
+    expect(refundMail.text).toContain('核查原始退款工单状态后再决定是否重试')
+    expect(refundMail.text).toContain('仅记账')
+    expect(refundMail.text).toContain('https://example.test/admin/events')
+
+    const chat = alertChatText(refundAlert)
+    expect(chat).toContain('1 笔退款待人工对账')
+    expect(chat).not.toContain('付款成功回调没有入账')
+    expect(chat).toContain('核查原始退款工单状态后再决定是否重试')
+
+    const payReviewMail = renderEmail(
+      'admin_alert',
+      { kind: 'payment_review', count: 2, total: null, windowMinutes: 1440, detail: 'dodo payment.succeeded orphan' },
+      ctx,
+    )
+    expect(payReviewMail.subject).toBe(`[${site.brandName}] 告警：2 笔付款待人工核对`)
+    expect(payReviewMail.text).toContain('付款成功回调没有入账')
+
+    // 仅存在退款 review 时只产出 refund_review，不产出 payment_review
+    expect(kinds(stats({ refundReview: { count: 1, latest: 'waffo refund.failed review' } }))).toEqual(['refund_review'])
+
+    // 管理后台事件页说明明确区分付款异常与退款待人工对账，引导先查 Waffo 原始退款工单状态
+    const eventsPage = readFileSync('src/routes/admin/events.tsx', 'utf8')
+    expect(eventsPage).toContain('待人工对账')
+    expect(eventsPage).toContain('核查原始退款工单状态后再决定是否重试')
+
+    // en / zh 错误提示同步保持一致
+    expect(en(site).errors.refund_reconciliation_required).toMatch(/refund ticket status.*Waffo.*retry/i)
+    expect(zh(site).errors.refund_reconciliation_required).toContain('Waffo')
+    expect(zh(site).errors.refund_reconciliation_required).toContain('核查原始退款工单状态后再决定是否重试')
   })
 })
 

@@ -617,6 +617,7 @@ export function en(s: S) {
       queue_unavailable: 'Our render queue is busy. Your credits were returned; please try again.',
       payment_not_configured: 'Payments are not available right now.',
       payment_provider_error: 'The payment provider did not respond. Please try again.',
+      refund_reconciliation_required: 'This refund requires manual verification. Check the original refund ticket status in the Waffo / payment provider dashboard before deciding whether to retry.',
       invalid_email: 'Please enter a valid email address.',
       invalid_message: 'Please write between 10 and 5000 characters.',
       generation_in_progress: 'This video is still rendering.',

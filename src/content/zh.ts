@@ -573,6 +573,7 @@ export function zh(s: S): Content {
       queue_unavailable: '生成队列繁忙，积分已退回，请重试。',
       payment_not_configured: '支付暂不可用。',
       payment_provider_error: '支付商未响应，请重试。',
+      refund_reconciliation_required: '该笔退款需人工对账：请先前往 Waffo 等支付商后台核查原始退款工单状态后再决定是否重试。',
       invalid_email: '请输入有效的邮箱地址。',
       invalid_message: '留言长度需在 10 到 5000 字之间。',
       generation_in_progress: '该视频仍在生成中。',
