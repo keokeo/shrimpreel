@@ -1,9 +1,16 @@
 import { createHash, createVerify, generateKeyPairSync } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { collectHealthStats, evaluateHealth } from '#/server/alerts'
 import { processPaymentEvent, requestProviderRefund } from '#/server/orders'
 import { createWaffoProvider, normalizeWaffoEvent } from '#/server/payments/waffo'
-import { WAFFO_REFUND_TIMEOUT_MS, submitWaffoMerchantRefund } from '#/server/payments/waffo-refund'
+import {
+  WAFFO_REFUND_TIMEOUT_MS,
+  submitWaffoMerchantRefund,
+  waffoRefundIdempotencySource,
+  waffoRefundLegacyIdempotencySource,
+} from '#/server/payments/waffo-refund'
+import { sha256Hex } from '#/server/util'
 import { d1Shim, kvShim, migrate } from './d1-sqlite'
 
 // 商户退款：SDK 0.27 没有商户退款资源，保留原有的签名请求（refund-ticket/create-ticket）。
@@ -288,5 +295,178 @@ describe('submitWaffoMerchantRefund', () => {
     })
     expect(retry500.attemptKey).toBe(pending500.attemptKey)
     expect(calls[3]!.headers.get('x-idempotency-key')).toBe(calls[1]!.headers.get('x-idempotency-key'))
+  })
+
+  it('旧站在已有在途退款工单时升级 0023 迁移：历史行回退旧幂等哈希避免双退，新工单继续使用 0023 新键', async () => {
+    const sqlite = new DatabaseSync(':memory:')
+    sqlite.exec('PRAGMA foreign_keys = ON')
+    // 1) 模拟旧站处于 0022 版本（尚未执行 0023_refund_attempt_key.sql）
+    migrate(sqlite, 1, 22)
+    const now = '2026-11-28T08:00:00.000Z'
+    sqlite.prepare(`INSERT INTO users (id, email, credits, status, created_at) VALUES ('usr_leg', 'leg@example.com', 10, 'active', ?)`).run(now)
+    sqlite
+      .prepare(
+        `INSERT INTO orders (id, user_id, provider, package_id, credits, amount_cents, currency, status, provider_payment_id, paid_amount_cents, paid_currency, paid_at, created_at, updated_at)
+         VALUES ('ord_leg', 'usr_leg', 'waffo', 'starter', 10, 990, 'USD', 'paid', 'PAY_LEG', 990, 'USD', ?, ?, ?)`,
+      )
+      .run(now, now, now)
+    // 在途历史退款工单（0022 结构无 attempt_key 列）
+    sqlite
+      .prepare(
+        `INSERT INTO refund_attempts (id, order_id, provider, amount_cents, currency, status, created_at, updated_at)
+         VALUES ('rfa_legacy_1', 'ord_leg', 'waffo', 330, 'USD', 'pending', ?, ?)`,
+      )
+      .run(now, now)
+
+    // 2) 原地执行 0023 迁移，历史行 attempt_key 为 NULL
+    migrate(sqlite, 23)
+    expect(sqlite.prepare(`SELECT attempt_key FROM refund_attempts WHERE id = 'rfa_legacy_1'`).get()).toEqual({ attempt_key: null })
+
+    const db = d1Shim(sqlite) as unknown as D1Database
+    const { privateKey } = keyPair('pkcs8')
+    const env = { DB: db, KV: kvShim(), WAFFO_MERCHANT_ID: MERCHANT, WAFFO_PRIVATE_KEY: privateKey } as unknown as Env
+    const provider = createWaffoProvider(env)
+    const order = { id: 'ord_leg', package_id: 'starter' }
+    const req = { providerPaymentId: 'PAY_LEG', amountCents: 330, fullAmount: false, currency: 'USD', reason: 'retry across 0023' }
+
+    const calls: Call[] = []
+    let seq = 0
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers), body: String(init.body) })
+      seq += 1
+      return new Response(JSON.stringify({ data: { ticket: { id: `TKT_LEG_${seq}`, status: 'pending' } } }), { status: 200 })
+    })
+
+    // 3) 重试历史在途工单：X-Idempotency-Key 必须严格等于 0023 之前的旧哈希算法，外部单号保持 ord_leg:330:rfa_legacy_1
+    const retriedLegacy = await requestProviderRefund(db, order, provider, req)
+    expect(retriedLegacy.attemptId).toBe('rfa_legacy_1')
+    const expectedLegacyKey = await sha256Hex(`waffo-refund:${MERCHANT}:ord_leg:PAY_LEG:330:USD:rfa_legacy_1`)
+    expect(calls[0]!.headers.get('x-idempotency-key')).toBe(expectedLegacyKey)
+    expect(JSON.parse(calls[0]!.body).refundTicketMerchantExternalId).toBe('ord_leg:330:rfa_legacy_1')
+    expect(waffoRefundLegacyIdempotencySource(MERCHANT, { ...req, orderId: 'ord_leg', attemptKey: 'ord_leg:330:rfa_legacy_1' })).toBe(
+      `waffo-refund:${MERCHANT}:ord_leg:PAY_LEG:330:USD:rfa_legacy_1`,
+    )
+
+    // 4) 沿用未带前缀旧格式 attempt_key 的行同样回退旧哈希
+    sqlite
+      .prepare(
+        `INSERT INTO refund_attempts (id, order_id, provider, amount_cents, currency, status, attempt_key, created_at, updated_at)
+         VALUES ('rfa_legacy_2', 'ord_leg', 'waffo', 400, 'USD', 'pending', 'rfa_legacy_2', ?, ?)`,
+      )
+      .run(now, now)
+    await requestProviderRefund(db, order, provider, { ...req, amountCents: 400 })
+    const expectedLegacyKey2 = await sha256Hex(`waffo-refund:${MERCHANT}:ord_leg:PAY_LEG:400:USD:rfa_legacy_2`)
+    expect(calls[1]!.headers.get('x-idempotency-key')).toBe(expectedLegacyKey2)
+    expect(JSON.parse(calls[1]!.body).refundTicketMerchantExternalId).toBe('ord_leg:400:rfa_legacy_2')
+
+    // 5) 历史工单（attempt_key IS NULL）收到带 refundTicketMerchantExternalId 的失败回调时仍能精确匹配关闭
+    const legacyFail = normalizeWaffoEvent({
+      eventId: 'evt_leg_fail',
+      eventType: 'refund.failed',
+      data: { refundTicketMerchantExternalId: 'ord_leg:330:rfa_legacy_1', failureReason: 'declined' },
+    })
+    expect(await processPaymentEvent(env, 'waffo', legacyFail, '{}')).toMatchObject({ status: 'processed', orderId: 'ord_leg' })
+    expect((sqlite.prepare(`SELECT status FROM refund_attempts WHERE id = 'rfa_legacy_1'`).get() as { status: string }).status).toBe('failed')
+
+    // 6) 之后新发起同金额 $3.30 工单：写入新 attempt_key 并使用 0023 新版幂等哈希
+    const freshAttempt = await requestProviderRefund(db, order, provider, req)
+    expect(freshAttempt.attemptId).not.toBe('rfa_legacy_1')
+    expect(freshAttempt.attemptKey).toBe(`ord_leg:330:${freshAttempt.attemptId}`)
+    const expectedNewKey = await sha256Hex(
+      waffoRefundIdempotencySource(MERCHANT, { ...req, orderId: 'ord_leg', attemptKey: freshAttempt.attemptKey }),
+    )
+    expect(calls[2]!.headers.get('x-idempotency-key')).toBe(expectedNewKey)
+    expect(calls[2]!.headers.get('x-idempotency-key')).not.toBe(expectedLegacyKey)
+  })
+
+  it('Waffo 退款失败回调缺失外部单号与工单 ID、仅携带 REF_ 事件 ID 时：取消模糊匹配，保留唯一 pending 尝试并记告警与待人工对账状态', async () => {
+    const sqlite = new DatabaseSync(':memory:')
+    sqlite.exec('PRAGMA foreign_keys = ON')
+    migrate(sqlite)
+    const now = new Date().toISOString()
+    sqlite.prepare(`INSERT INTO users (id, email, credits, status, created_at) VALUES ('usr_nf', 'nf@example.com', 10, 'active', ?)`).run(now)
+    sqlite
+      .prepare(
+        `INSERT INTO orders (id, user_id, provider, package_id, credits, amount_cents, currency, status, provider_payment_id, paid_amount_cents, paid_currency, paid_at, created_at, updated_at)
+         VALUES ('ord_nf', 'usr_nf', 'waffo', 'starter', 10, 990, 'USD', 'paid', 'PAY_NF', 990, 'USD', ?, ?, ?)`,
+      )
+      .run(now, now, now)
+    const db = d1Shim(sqlite) as unknown as D1Database
+    const { privateKey } = keyPair('pkcs8')
+    const env = { DB: db, KV: kvShim(), WAFFO_MERCHANT_ID: MERCHANT, WAFFO_PRIVATE_KEY: privateKey } as unknown as Env
+    const provider = createWaffoProvider(env)
+    const order = { id: 'ord_nf', package_id: 'starter' }
+
+    stubFetch(() => new Response(JSON.stringify({ data: { ticket: { id: 'TKT_ACTIVE', status: 'pending' } } }), { status: 200 }))
+    // 订单当前仅有一条 pending 退款尝试
+    const activeAttempt = await requestProviderRefund(db, order, provider, {
+      providerPaymentId: 'PAY_NF',
+      amountCents: 330,
+      fullAmount: false,
+      currency: 'USD',
+      reason: 'customer request',
+    })
+    expect((sqlite.prepare('SELECT COUNT(*) AS n FROM refund_attempts WHERE status = ?').get('pending') as { n: number }).n).toBe(1)
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      // 故障注入：Waffo 发送 refund.failed，缺失 merchantRefundOrderId / refundTicketMerchantExternalId / ticketId，仅携带 REF_ 事件 ID
+      const ambiguousEvent = normalizeWaffoEvent({
+        eventId: 'REF_orphan_fail_1',
+        eventType: 'refund.failed',
+        data: { paymentId: 'PAY_NF', reason: 'bank declined' },
+      })
+      expect(ambiguousEvent).toMatchObject({
+        kind: 'refund_failed',
+        eventId: 'REF_orphan_fail_1',
+        refundId: 'REF_orphan_fail_1',
+        ticketId: null,
+        attemptKey: null,
+        status: 'failed',
+      })
+
+      const result = await processPaymentEvent(env, 'waffo', ambiguousEvent, '{"eventId":"REF_orphan_fail_1"}')
+      // 必须返回可观测告警状态 review，不得静默 processed 或模糊关闭唯一 pending 尝试
+      expect(result.status).toBe('review')
+      expect(result.orderId).toBe('ord_nf')
+      expect(result.note).toContain('manual reconciliation required')
+      expect(result.note).toContain('REF_orphan_fail_1')
+
+      // 唯一一条 pending 退款尝试必须原封不动，防止错配污染导致重复退款
+      expect((sqlite.prepare('SELECT status FROM refund_attempts WHERE id = ?').get(activeAttempt.attemptId) as { status: string }).status).toBe('pending')
+
+      // 告警日志已记录
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('unmatched refund_failed'),
+        expect.objectContaining({ orderId: 'ord_nf', eventId: 'REF_orphan_fail_1', refundId: 'REF_orphan_fail_1', reason: 'missing_identifiers' }),
+      )
+
+      // payment_events 落库为 review 状态，并被健康检查 payment_review 告警捕获
+      const pe = sqlite.prepare(`SELECT status, error FROM payment_events WHERE event_id = 'REF_orphan_fail_1'`).get() as {
+        status: string
+        error: string
+      }
+      expect(pe.status).toBe('review')
+      expect(pe.error).toContain('REF_orphan_fail_1')
+
+      const stats = await collectHealthStats(env, Date.now())
+      expect(stats.paymentReview.count).toBe(1)
+      expect(evaluateHealth(stats)).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'payment_review', count: 1 })]),
+      )
+
+      // 同样验证完全无追踪字段（非 REF_ 事件 ID、无 attemptKey/ticketId/refundId）也不会模糊关闭
+      const bareEvent = normalizeWaffoEvent({
+        eventId: 'evt_bare_fail_2',
+        eventType: 'refund.failed',
+        data: { paymentId: 'PAY_NF', failureReason: 'unknown error' },
+      })
+      expect(bareEvent).toMatchObject({ kind: 'refund_failed', refundId: null, ticketId: null, attemptKey: null })
+      const bareResult = await processPaymentEvent(env, 'waffo', bareEvent, '{}')
+      expect(bareResult.status).toBe('review')
+      expect((sqlite.prepare('SELECT status FROM refund_attempts WHERE id = ?').get(activeAttempt.attemptId) as { status: string }).status).toBe('pending')
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })

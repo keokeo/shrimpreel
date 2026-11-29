@@ -114,8 +114,8 @@ export async function collectHealthStats(env: Env, now: number, since?: string):
   const deadStart = start('dead_letter')
   const accountStart = start('provider_account')
   const accountCodes = PROVIDER_ACCOUNT_ERRORS.map(() => '?').join(', ')
-  const reviewWhere = `e.status IN ('orphan', 'mismatch') AND e.created_at >= ?
-    AND (e.status = 'orphan' OR NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = e.order_id AND o.status IN ('paid', 'refunded')))`
+  const reviewWhere = `e.status IN ('orphan', 'mismatch', 'review') AND e.created_at >= ?
+    AND (e.status IN ('orphan', 'review') OR NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = e.order_id AND o.status IN ('paid', 'refunded')))`
   const providerBalance = await checkProviderBalance(env, now)
   const [finished, topErrors, deadLetters, accountErrors, backlog, webhooks, latestWebhook, reviews, latestReview, emails] = await db.batch([
     db

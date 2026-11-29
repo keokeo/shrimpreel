@@ -108,6 +108,8 @@ export interface RefundRequest {
   reason: string
   // 本次退款尝试的标识（refund_attempts.id 或尝试序号）：进行中退款的网络重试保持不变，前一次异步失败后再试必须更换
   attemptKey?: string | number
+  // 兼容 0023 迁移前已入库的在途退款尝试（refund_attempts.attempt_key 为空或沿用旧格式）：回退旧版幂等哈希，避免升级期间重试漂移双退
+  legacyIdempotency?: boolean
 }
 
 export interface RefundRequestResult {

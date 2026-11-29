@@ -604,6 +604,7 @@ export function en(s: S) {
       too_many_active_jobs: 'You already have 3 videos rendering. Please wait for one to finish.',
       maintenance: 'We’re doing some maintenance. Please try again in a little while.',
       checkout_paused: 'Payments aren’t open yet. Please check back soon.',
+      settings_unavailable: 'Service is temporarily unavailable. Please try again in a minute.',
       daily_limit: 'We’ve hit today’s rendering capacity. Please try again tomorrow; your credits were not used.',
       rate_limited: 'Too many requests. Please wait a minute and try again.',
       file_too_large: 'That file is larger than 10 MB.',

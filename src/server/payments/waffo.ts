@@ -205,10 +205,7 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         refundAmountCents: displayToMinor(data.refundedAmount ?? data.amount, currency),
         originalAmountCents: displayToMinor(data.originalChargedAmount ?? record(data.originalPayment).total, currency),
         ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id) ?? str(record(data.refundTicket).id),
-        attemptKey:
-          str(data.refundTicketMerchantExternalId) ??
-          str(record(data.ticket).refundTicketMerchantExternalId) ??
-          str(record(data.refundTicket).refundTicketMerchantExternalId),
+        attemptKey: refundAttemptKey(data),
       }
     case 'refund.failed':
     case 'refund.rejected':
@@ -222,12 +219,10 @@ export function normalizeWaffoEvent(payload: Record<string, unknown>): PaymentEv
         eventType,
         orderId,
         providerPaymentId: str(data.paymentId),
-        refundId: str(data.refundId),
+        // Waffo 退款失败回调缺失 data.refundId 时可能仅携带 REF_ 事件 ID：保留为 refundId 便于追踪对账，但下游绝不据此模糊关闭尝试
+        refundId: str(data.refundId) ?? (eventId.startsWith('REF_') ? eventId : null),
         ticketId: str(data.ticketId) ?? str(data.refundTicketId) ?? str(record(data.ticket).id) ?? str(record(data.refundTicket).id),
-        attemptKey:
-          str(data.refundTicketMerchantExternalId) ??
-          str(record(data.ticket).refundTicketMerchantExternalId) ??
-          str(record(data.refundTicket).refundTicketMerchantExternalId),
+        attemptKey: refundAttemptKey(data),
         status,
         reason: str(data.reason) ?? str(data.failureReason) ?? str(data.message),
       }
@@ -291,6 +286,17 @@ function isoDate(value: unknown) {
 
 function str(value: unknown) {
   return typeof value === 'string' && value ? value : typeof value === 'number' ? String(value) : null
+}
+
+function refundAttemptKey(data: Record<string, unknown>) {
+  return (
+    str(data.refundTicketMerchantExternalId) ??
+    str(data.merchantRefundOrderId) ??
+    str(record(data.ticket).refundTicketMerchantExternalId) ??
+    str(record(data.ticket).merchantRefundOrderId) ??
+    str(record(data.refundTicket).refundTicketMerchantExternalId) ??
+    str(record(data.refundTicket).merchantRefundOrderId)
+  )
 }
 
 function record(value: unknown) {

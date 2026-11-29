@@ -41,6 +41,7 @@ function AdminEvents() {
           ['failed', '失败'],
           ['orphan', '找不到订单'],
           ['mismatch', '金额/商品不符'],
+          ['review', '待人工对账'],
         ]}
       />
       <LoadState loading={loading && !data} error={error} empty={!!data && !rows.length} />

@@ -560,6 +560,7 @@ export function zh(s: S): Content {
       too_many_active_jobs: '你已有 3 个视频在生成中，请等待完成后再试。',
       maintenance: '系统维护中，请稍后再试。',
       checkout_paused: '支付暂未开放，请稍后再来。',
+      settings_unavailable: '服务暂不可用，请稍后再试。',
       daily_limit: '今天的生成名额已满，请明天再试，本次没有扣积分。',
       rate_limited: '请求过于频繁，请稍后再试。',
       file_too_large: '文件超过 10 MB。',

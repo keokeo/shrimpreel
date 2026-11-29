@@ -294,8 +294,8 @@ app.post('/api/uploads', async (c) => {
 
 app.post('/api/generations', async (c) => {
   const user = requireUser(c)
-  // 维护模式与每日上限门禁直读权威 D1，避免多实例下 KV 写/删故障导致旧缓存掩盖开关变更
-  const settings = await getSettings(c.env, { fresh: true })
+  // 维护模式与每日上限门禁直读权威 D1；D1 异常时 fail-closed 返回 503，避免维护/上限开关被绕过
+  const settings = await getSettings(c.env, { fresh: true, failClosed: true })
   assertOpen(settings, user)
   await rateLimit(c.env.GENERATE_LIMITER, user.id)
   const body = await readJson<{ uploadId: string; uploadIds: unknown; durationId: string; styleId?: string; mockOutcome: string; locale: string; consent: unknown; turnstileToken?: string }>(c)
@@ -535,8 +535,8 @@ app.post('/api/redeem', async (c) => {
 
 app.post('/api/checkout', async (c) => {
   const user = requireUser(c)
-  // 维护模式、暂停收款和收款渠道开关门禁直读权威 D1，确保 KV 写/删失败时绝不被旧缓存放行
-  const settings = await getSettings(c.env, { fresh: true })
+  // 维护模式、暂停收款和收款渠道开关门禁直读权威 D1；D1 异常时 fail-closed 返回 503，绝不回退默认放行
+  const settings = await getSettings(c.env, { fresh: true, failClosed: true })
   assertCheckoutOpen(settings, user)
   await rateLimit(c.env.AUTH_LIMITER, `checkout:${user.id}`)
   const body = await readJson<{ packageId: string; locale: string }>(c)

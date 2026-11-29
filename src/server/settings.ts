@@ -162,11 +162,14 @@ async function loadStored(db: D1Database) {
   return stored
 }
 
-// KV 只是缓存：读、写失败（限额、短暂故障、坏 JSON）都不能让注册、登录、下单等入口 500。
-// 读失败回退 D1；D1 也失败时用 site.ts 的默认值（DEFAULT_SETTINGS），只记日志，不回写缓存。
-// fresh=true（用于结账、生成等开关门禁）或当前绑定的 KV 缓存已知陈旧时，直接读权威 D1，绝不被旧 KV 缓存掩盖
-export async function getSettings(env: Env, options?: { fresh?: boolean }): Promise<RuntimeSettings> {
-  const bypassCache = Boolean(options?.fresh) || (env.KV != null && staleKvs.has(env.KV)) || (env.DB != null && staleDbs.has(env.DB))
+// KV 只是缓存：读、写失败（限额、短暂故障、坏 JSON）都不能让注册、登录、展示等入口 500。
+// 读失败回退 D1；D1 也失败时：
+// - 默认（只读展示/回调等非门禁路径）优雅降级为 site.ts 默认值（DEFAULT_SETTINGS），只记日志，不回写缓存；
+// - failClosed=true（结账、生成等关键写门禁）拒绝放行并抛出 503 settings_unavailable，防止维护模式/暂停收款在 D1 故障时被绕过。
+// fresh=true、failClosed=true 或当前绑定的 KV 缓存已知陈旧时，直接读权威 D1，绝不被旧 KV 缓存掩盖
+export async function getSettings(env: Env, options?: { fresh?: boolean; failClosed?: boolean }): Promise<RuntimeSettings> {
+  const failClosed = Boolean(options?.failClosed)
+  const bypassCache = Boolean(options?.fresh) || failClosed || (env.KV != null && staleKvs.has(env.KV)) || (env.DB != null && staleDbs.has(env.DB))
   let stored: Record<string, unknown> | null = null
   if (!bypassCache) {
     try {
@@ -179,7 +182,8 @@ export async function getSettings(env: Env, options?: { fresh?: boolean }): Prom
   try {
     stored = await loadStored(env.DB)
   } catch (error) {
-    console.error('[settings] D1 read failed, using defaults', error instanceof Error ? error.message : 'error')
+    console.error('[settings] D1 read failed,', failClosed ? 'failing closed (503)' : 'using defaults', error instanceof Error ? error.message : 'error')
+    if (failClosed) throw new ApiError(503, 'settings_unavailable', 'Failed to read runtime settings from D1')
     return mergeSettings({})
   }
   try {
