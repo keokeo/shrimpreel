@@ -175,7 +175,8 @@ describe('营销页预渲染：模板与路径', () => {
     expect(await get('/zh/pricing?utm_source=x')).toBeNull()
     expect(await get('/zh/pricing', 'POST')).toBeNull()
     expect(await get('/contact')).toBeNull()
-    expect(assets.fetch).toHaveBeenCalledTimes(2)
+    // GET 与 HEAD 同一页：编译结果按 ASSETS 绑定缓存，只读一次静态资源（其余请求在读取前就被拒绝）
+    expect(assets.fetch).toHaveBeenCalledTimes(1)
   })
 
   it('没有预渲染文件、没有 ASSETS 绑定、读取出错或模板没有占位符时回到 SSR', async () => {
