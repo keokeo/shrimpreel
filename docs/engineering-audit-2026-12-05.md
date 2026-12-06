@@ -14,7 +14,7 @@
 | 单测 | 55 个文件 / 497 条 | 58 个文件 / 510 条 | +13 条（回归 7、属性 1、编译模板 5；原有 1 条断言按缓存行为更新），只增不减 |
 | D1 迁移（本地 miniflare） | 23/23 ✅ | 23/23 ✅ | `wrangler d1 migrations apply DB --local --persist-to <tmp>`，没有新增迁移 |
 | 构建 + 预渲染 | 16 页预渲染并校验通过 | 16 页预渲染并校验通过 | `scripts/build-release.mjs --mode production` |
-| e2e（Playwright 全量） | 88 通过 / 4 跳过 | 见 PR 描述 | 本地 mock，串行 |
+| e2e（Playwright 全量） | 88 通过 / 4 跳过 | 88 通过 / 4 跳过 | 本地 mock，串行，3.7 分钟 |
 | 预渲染页每次请求的模板填充 | 70.5 µs（中位数） | 22.0 µs（中位数） | 约 3.2 倍，输出逐字节一致；同时省掉每次请求的 `ASSETS.fetch` 和 74 KB 文本解码 |
 | `POST /api/generations` 前置校验的 D1 往返 | 3~5 次串行 | 1 次（`db.batch`） | 报错优先级不变 |
 | 客户端 JS | 60 个文件，gzip 227.2 KiB | 60 个文件，gzip 227.2 KiB | 没有变化（本次没有动前端打包） |
