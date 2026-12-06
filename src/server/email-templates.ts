@@ -323,8 +323,6 @@ const ADMIN_RENDERERS: { [K in AdminTemplate]: Render<K> } = {
   },
 }
 
-export const ADMIN_TEMPLATES = Object.keys(ADMIN_RENDERERS) as readonly EmailTemplate[]
-
 export function isEmailTemplate(value: string): value is EmailTemplate {
   return Object.hasOwn(USER_TEMPLATES, value) || Object.hasOwn(ADMIN_RENDERERS, value)
 }
