@@ -209,6 +209,14 @@ describe('checkConfig', () => {
     expect(keys({ ...ready({ secrets: { PVUV_INGEST_TOKEN: true } }), pvuvSiteId: 'pvuv_site_1' })).toEqual([])
     expect(keys({ ...ready({ vars: { APP_ENV: 'staging', WAFFO_ENVIRONMENT: 'test' } }), pvuvSiteId: 'pvuv_site_1' })).toEqual([])
   })
+
+  it('Cloud Run 后处理地址与共享令牌必须同时配置', () => {
+    expect(keys(ready({ secrets: { POSTPROCESS_URL: 'https://postprocess.example.run.app' } }))).toEqual(['error:POSTPROCESS_AUTH_TOKEN'])
+    expect(keys(ready({ secrets: { POSTPROCESS_AUTH_TOKEN: 'token' } }))).toEqual(['error:POSTPROCESS_URL'])
+    expect(keys(ready({ secrets: { POSTPROCESS_URL: true, POSTPROCESS_AUTH_TOKEN: true } }))).toEqual([])
+    expect(keys(ready({ secrets: { POSTPROCESS_URL: 'http://postprocess.example.run.app', POSTPROCESS_AUTH_TOKEN: 'token' } }))).toEqual(['error:POSTPROCESS_URL'])
+    expect(keys(ready({ secrets: { POSTPROCESS_URL: 'https://user:password@postprocess.example.run.app', POSTPROCESS_AUTH_TOKEN: 'token' } }))).toEqual(['error:POSTPROCESS_URL'])
+  })
 })
 
 describe('doctor', () => {
