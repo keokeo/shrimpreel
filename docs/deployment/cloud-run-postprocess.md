@@ -4,7 +4,7 @@ Deploy `containers/postprocess` (`ffmpeg` + `c2patool`) to Google Cloud Run for 
 
 ## Prerequisites
 
-- GCP Project: `gen-lang-client-0613137669`
+- GCP Project: `<YOUR_GCP_PROJECT_ID>`
 - Region: `us-west1`
 - Required APIs: `run.googleapis.com`, `cloudbuild.googleapis.com`, `artifactregistry.googleapis.com`
 - Cloud Run HTTP/1.1 ingress is limited to `32 MiB`, so `MAX_INPUT_BYTES` defaults to `32 MiB` (`32 * 1024 * 1024`). The Worker only sends buffered inputs up to `24 MiB`, matching its current memory budget. Responses omit `Content-Length` and stream via `Transfer-Encoding: chunked`, which Cloud Run supports.
@@ -29,7 +29,7 @@ Run from the repository root:
 ```bash
 gcloud run deploy video-postprocess \
   --source=containers/postprocess \
-  --project=gen-lang-client-0613137669 \
+  --project=<YOUR_GCP_PROJECT_ID> \
   --region=us-west1 \
   --allow-unauthenticated \
   --min-instances=0 \
@@ -73,12 +73,12 @@ curl -sS "https://<CLOUD_RUN_SERVICE_URL>/health"
 Roll back to a previous Cloud Run revision:
 
 ```bash
-gcloud run revisions list --service=video-postprocess --project=gen-lang-client-0613137669 --region=us-west1
-gcloud run services update-traffic video-postprocess --to-revisions=<PREVIOUS_REVISION>=100 --project=gen-lang-client-0613137669 --region=us-west1
+gcloud run revisions list --service=video-postprocess --project=<YOUR_GCP_PROJECT_ID> --region=us-west1
+gcloud run services update-traffic video-postprocess --to-revisions=<PREVIOUS_REVISION>=100 --project=<YOUR_GCP_PROJECT_ID> --region=us-west1
 ```
 
 Delete the Cloud Run service completely:
 
 ```bash
-gcloud run services delete video-postprocess --project=gen-lang-client-0613137669 --region=us-west1
+gcloud run services delete video-postprocess --project=<YOUR_GCP_PROJECT_ID> --region=us-west1
 ```
