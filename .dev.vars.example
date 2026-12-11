@@ -26,3 +26,6 @@ PAYMENT_NOTIFY_WEBHOOK_URL=
 RESEND_API_KEY=
 # PVUV 爬虫访问上报令牌（可选）：site.analytics.pvuvSiteId 非空时，在 pvuv.ai 后台建仅上报令牌填入，见 docs/env.md
 PVUV_INGEST_TOKEN=
+# Cloud Run 视频后处理（可选，默认关闭；Workers 免费版不建议开启）：同时设置 URL 和 token 才启用，过期时间见 wrangler.jsonc 的 POSTPROCESS_EXPIRES_AT
+POSTPROCESS_URL=
+POSTPROCESS_AUTH_TOKEN=

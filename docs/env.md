@@ -32,6 +32,7 @@
 | `D1_BACKUP_MODE` | `r2`、`time-travel` | 否（缺省按 `r2`） | D1 备份方式（`src/server/cron.ts`）。`r2`：Cron 整点档每天把全库导出成 SQL、gzip 后存进 MEDIA 的 `backups/d1/`，恢复见 `scripts/restore-d1.mjs`。`time-travel`：不做全库导出，只依赖 D1 自带的 Time Travel（免费版 7 天、付费版 30 天内任意分钟），Workers 免费版建议用它——全库导出随数据量增长，迟早超过 Cron 单次 CPU 上限。其他值检查报错。后台手动备份不受影响 |
 | `GOOGLE_CLIENT_ID` | OAuth Client ID | 是 | 站点只有 Google 登录，留空就没人能登录 |
 | `UMAMI_ORIGIN` | 不带路径的 https 地址，如 `https://umami.example.com` | 否 | Umami 实例地址，留空则不代理。只在 Worker 端使用（`/s/script.js`、`/s/api/send` 同域代理），不进前端，页面源码里看不到实例域名；格式不对时检查给出警告。实例要带 GeoLite2 数据库（Vercel 上部署时设 `BUILD_GEO=1` 再重新部署）：代理把访客 IP 放进 `payload.ip`，Umami 据此查国家，没有数据库会返回 500。只有 `APP_ENV=production` 才转发上报和取脚本（其它环境 `/s/script.js` 返回空 JS），`/admin` 页面不转发 |
+| `POSTPROCESS_EXPIRES_AT` | ISO 8601 时间，如 `2027-02-13T00:00:00Z` | 否 | 可选的 Cloud Run 后处理到期时间。到期或格式无效时 Worker 会跳过后处理，继续用原有的本地 XMP 路径（默认未启用后处理，Cloudflare Workers 免费版不建议开启） |
 | `TURNSTILE_SITE_KEY` | 站点密钥 | 否 | 留空则留言和举报表单不做人机校验，免费用户（没有已付订单）生成前也不要求人机验证（`src/server/anti-abuse.ts` 第 4 层），检查时给出警告 |
 | `ADMIN_EMAILS` | 逗号分隔的邮箱 | 是 | 这些邮箱登录时自动成为管理员，同时接收举报、留言提醒和系统告警。从列表里删掉不会撤销管理员角色 |
 | `EMAIL_FROM` | 发件地址 | 否 | 域名要先在 Cloudflare Email Service 完成 Onboard（配了 `RESEND_API_KEY` 时改为在 Resend 验证）。留空则不发信，后台“邮件”页记为 skipped |
@@ -53,6 +54,7 @@
 | `PAYMENT_NOTIFY_WEBHOOK_URL` | 可选 | 每笔订单首次入账（含后台补单）时往聊天群发一条付款消息：金额、套餐、积分、来源和订单号。按域名识别：Telegram 填 `https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>`；飞书 / Lark 填自定义机器人地址（不要开“签名校验”，可以用关键词“新付款”）；Discord 填频道 webhook；其他地址（如 Slack Incoming Webhook）发 `{"text": ...}`。发送失败只记日志，不影响入账。也会收到运维告警（健康检查、备份失败、视频服务商余额低于 10 美元；同一类告警每 6 小时最多一条），飞书关键词建议同时加“告警”。地址里带 token，所以放 secret。可选 secret，类型声明在 `src/env.d.ts` |
 | `RESEND_API_KEY` | 可选 | 配了且 `EMAIL_FROM` 非空时，全部交易邮件改走 [Resend](https://resend.com/)（`POST /emails`），不再用 `send_email` binding；不配则行为不变。Workers Free 上 Email Service 只能发给 Cloudflare 里已验证的地址，Resend 免费档（每月 3000 封、每天 100 封）可以发给用户。发件域名要先在 Resend 的 Domains 验证，后台“测试连接”会注明走的是哪个渠道。可选 secret，类型声明在 `src/env.d.ts` |
 | `PVUV_INGEST_TOKEN` | 配了 `site.analytics.pvuvSiteId` 时推荐 | 在 `pvuv.ai` 后台为对应统计站点创建的**仅上报**令牌；`APP_ENV=production` 下 Worker 对公开页面 `GET`（200/404）识别搜索引擎与 AI 爬虫 User-Agent 并经 `ctx.waitUntil` 异步上报 `crawler_hits`。不配时前端无 Cookie 访问统计照常工作，但服务端不报爬虫命中，上线检查给出提醒。可选 secret，类型声明在 `src/env.d.ts` |
+| `POSTPROCESS_URL`、`POSTPROCESS_AUTH_TOKEN` | 同时启用 Cloud Run 后处理时（默认关闭） | 分别是 Cloud Run HTTPS 服务地址和与服务端相同的 Bearer token。两者都留空时关闭后处理，只设置其中一个或使用非 HTTPS 地址时部署检查报错。**Cloudflare Workers 免费版不建议开启**（保持留空关闭）：缓冲成片上传与 multipart 响应解析会显著占用 Isolate 内存和 10 ms CPU 预算。部署步骤见 [Cloud Run 后处理](deployment/cloud-run-postprocess.md) |
 
 切换支付商后，只要旧支付商还有订单可能退款或需要查单，就保留它的 secret。
 
