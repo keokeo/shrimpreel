@@ -212,8 +212,13 @@ export const referralActive = (settings: RuntimeSettings) => settings.referralRe
 // 全站每日生成上限（UTC 自然日）。预检查只为尽早拒绝；并发提交由 batch 里的断言兜底，超出时整个 batch 回滚
 export const utcDayStart = (now: string) => `${now.slice(0, 10)}T00:00:00.000Z`
 
+// 当天（UTC）已创建的任务数；语句单独导出，生成接口把它和其他前置查询放进同一个 db.batch（一次往返）
+export function generationsTodayStatement(db: D1Database, now: string) {
+  return db.prepare('SELECT COUNT(*) AS n FROM generations WHERE created_at >= ?').bind(utcDayStart(now))
+}
+
 export async function generationsToday(db: D1Database, now: string) {
-  return (await db.prepare('SELECT COUNT(*) AS n FROM generations WHERE created_at >= ?').bind(utcDayStart(now)).first<number>('n')) ?? 0
+  return (await generationsTodayStatement(db, now).first<number>('n')) ?? 0
 }
 
 export function dailyCapGuard(db: D1Database, cap: number, now: string) {

@@ -90,6 +90,13 @@ type GoogleId = {
   }
 }
 
+// Google Identity Services 脚本挂在 window 上的全局对象
+declare global {
+  interface Window {
+    google?: GoogleId
+  }
+}
+
 function GoogleOneTap({ clientId, initialNonce, onSignedIn }: { clientId: string; initialNonce: string | null; onSignedIn: () => Promise<void> }) {
   const initialNonceRef = useRef(initialNonce)
   useEffect(() => {
@@ -97,7 +104,7 @@ function GoogleOneTap({ clientId, initialNonce, onSignedIn }: { clientId: string
     let cancelled = false
     let nonce: Promise<string | null> | null = null
     const start = async () => {
-      const google = (window as unknown as { google?: GoogleId }).google
+      const google = window.google
       if (cancelled || !google) return
       // 服务端签发的 nonce 同时存在 cookie 里，提交 credential 时核对，防止截获的 id_token 被重放
       const value = await nonce
@@ -147,7 +154,7 @@ function GoogleOneTap({ clientId, initialNonce, onSignedIn }: { clientId: string
     }
     return () => {
       cancelled = true
-      ;(window as unknown as { google?: GoogleId }).google?.accounts.id.cancel()
+      window.google?.accounts.id.cancel()
     }
   }, [clientId, onSignedIn])
   return null

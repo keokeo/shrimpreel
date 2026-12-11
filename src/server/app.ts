@@ -7,7 +7,7 @@ import { GENERATION_ID_PATTERN } from '#/lib/xmp'
 import { exportFileName, exportUserData } from './account-export'
 import { adminRoutes } from './admin'
 import { runHealthCheck } from './alerts'
-import { bonusEmailHash, userHasPaidOrder } from './anti-abuse'
+import { bonusEmailHash, paidOrderStatement, userHasPaidOrder } from './anti-abuse'
 import { backupDatabase } from './backup'
 import { classifyTouch, deviceFromUserAgent, requestAttribution, sanitizeTouch } from './attribution'
 import { deletedEmailHash, endSession, loadSessionUser, publicUser, startSession, upsertUser } from './auth'
@@ -16,7 +16,7 @@ import { normalizedUrlOrigin } from './config-health'
 import { clawbackStatements, expireStatements, ledgerStatements } from './credits'
 import { consentText } from './consent'
 import { CSP_REPORT_PATH, summarizeCspReports } from './csp'
-import { exchangeGoogleCode, googleAuthRedirect, googleClientId, googleOAuthConfig, verifyGoogleIdToken } from './google'
+import { exchangeGoogleCode, googleAuthRedirect, googleClientId, googleOAuthConfig, verifyGoogleIdToken, type GoogleProfile } from './google'
 import { publicGeneration, publicOrder, rateLimit, readJson, requireUser, pageParams } from './http'
 import { enqueueJob, failGeneration, handleDeadLetter, handleVideoJob } from './jobs'
 import { handoffRoutes } from './handoff'
@@ -26,7 +26,7 @@ import { processPaymentEvent } from './orders'
 import { reconcileOrder, reconcilePendingOrders } from './reconcile'
 import { normalizeCode, redeemCode } from './redeem'
 import { REFERRAL_COOKIE, ensureReferralCode, normalizeReferralCode, referralSummary, requestReferral } from './referrals'
-import { assertCheckoutOpen, assertOpen, dailyCapGuard, generationsToday, getSettings, publicNotice, referralActive } from './settings'
+import { assertCheckoutOpen, assertOpen, dailyCapGuard, generationsToday, generationsTodayStatement, getSettings, publicNotice, referralActive } from './settings'
 import { seoRoutes } from './seo'
 import { assertShareable, findSharedGeneration, loadShare, readSharePoster, startShare, stopShare } from './shares'
 import { notifyContactMessage, runTakedownReminders } from './notifications'
@@ -94,7 +94,7 @@ app.get('/api/health', (c) => c.json({ ok: true, time: nowIso() }))
 
 // CSP 违规报告（server/csp.ts）：只写日志不落库；按 IP 限流，超限或报告过大时静默丢弃
 app.post(CSP_REPORT_PATH, async (c) => {
-  const ip = c.req.header('cf-connecting-ip') ?? 'local'
+  const ip = clientIp(c)
   const allowed = !c.env.AUTH_LIMITER || (await c.env.AUTH_LIMITER.limit({ key: `csp:${ip}` })).success
   const size = Number(c.req.header('content-length'))
   if (allowed && size > 0 && size <= 16_384) {
@@ -105,7 +105,7 @@ app.post(CSP_REPORT_PATH, async (c) => {
 
 // 前端错误上报（server/client-error.ts）：同样只写日志、按 IP 限流，超限、过大或格式不对时静默丢弃
 app.post(CLIENT_ERROR_PATH, async (c) => {
-  const ip = c.req.header('cf-connecting-ip') ?? 'local'
+  const ip = clientIp(c)
   const allowed = !c.env.AUTH_LIMITER || (await c.env.AUTH_LIMITER.limit({ key: `client-error:${ip}` })).success
   const size = Number(c.req.header('content-length'))
   if (allowed && size > 0 && size <= 8_192) {
@@ -155,7 +155,7 @@ app.get('/api/me', async (c) => {
 // ---------- Auth ----------
 
 app.get('/api/auth/google/start', async (c) => {
-  await rateLimit(c.env.AUTH_LIMITER, c.req.header('cf-connecting-ip') ?? 'local')
+  await rateLimit(c.env.AUTH_LIMITER, clientIp(c))
   const config = googleOAuthConfig(c.env, new URL(c.req.url).origin)
   if (!config) throw new ApiError(503, 'google_not_configured')
   const { url, state, verifier, nonce } = await googleAuthRedirect(config)
@@ -182,19 +182,7 @@ app.get('/api/auth/google/callback', async (c) => {
   const config = googleOAuthConfig(c.env, new URL(c.req.url).origin)
   if (!config) throw new ApiError(503, 'google_not_configured')
   try {
-    const profile = await exchangeGoogleCode(code, config, { verifier, nonce })
-    const user = await upsertUser(c.env, {
-      email: profile.email,
-      name: profile.name,
-      picture: profile.picture,
-      googleSub: profile.sub,
-      country: c.req.header('cf-ipcountry') ?? null,
-      locale: null,
-      signupIp: c.req.header('cf-connecting-ip') ?? null,
-      attribution: requestAttribution(c, 'first'),
-      referral: await requestReferral(c),
-    })
-    await startSession(c, user.id)
+    await googleSignIn(c, await exchangeGoogleCode(code, config, { verifier, nonce }))
   } catch (error) {
     const code = error instanceof ApiError ? error.code : 'oauth_failed'
     if (!(error instanceof ApiError)) console.error(error)
@@ -203,23 +191,8 @@ app.get('/api/auth/google/callback', async (c) => {
   return c.redirect(safeRedirectPath(redirectTo, '/dashboard'))
 })
 
-// One Tap 初始化前先取 nonce：同一个值存进只发往登录接口的 cookie，Google 签进 id_token，提交时两者必须一致
-app.get('/api/auth/google/nonce', (c) => {
-  if (!googleClientId(c.env)) throw new ApiError(503, 'google_not_configured')
-  const nonce = issueOneTapNonce(c)
-  c.header('Cache-Control', 'no-store')
-  return c.json({ nonce })
-})
-
-app.post('/api/auth/google/one-tap', async (c) => {
-  await rateLimit(c.env.AUTH_LIMITER, c.req.header('cf-connecting-ip') ?? 'local')
-  const clientId = googleClientId(c.env)
-  if (!clientId) throw new ApiError(503, 'google_not_configured')
-  const { credential } = await readJson<{ credential: string }>(c)
-  if (!credential) throw new ApiError(400, 'missing_credential')
-  const nonce = getCookie(c, ONE_TAP_NONCE_COOKIE) ?? ''
-  deleteCookie(c, ONE_TAP_NONCE_COOKIE, { path: '/api/auth/google', secure: isProduction(c.env) })
-  const profile = await verifyGoogleIdToken(credential, clientId, nonce)
+// Google 授权码回调与 One Tap 共用：按 Google 资料建号或登录（新用户带上注册 IP、归因和邀请人），再开会话
+async function googleSignIn(c: Context<AppContext>, profile: GoogleProfile) {
   const user = await upsertUser(c.env, {
     email: profile.email,
     name: profile.name,
@@ -232,6 +205,26 @@ app.post('/api/auth/google/one-tap', async (c) => {
     referral: await requestReferral(c),
   })
   await startSession(c, user.id)
+  return user
+}
+
+// One Tap 初始化前先取 nonce：同一个值存进只发往登录接口的 cookie，Google 签进 id_token，提交时两者必须一致
+app.get('/api/auth/google/nonce', (c) => {
+  if (!googleClientId(c.env)) throw new ApiError(503, 'google_not_configured')
+  const nonce = issueOneTapNonce(c)
+  c.header('Cache-Control', 'no-store')
+  return c.json({ nonce })
+})
+
+app.post('/api/auth/google/one-tap', async (c) => {
+  await rateLimit(c.env.AUTH_LIMITER, clientIp(c))
+  const clientId = googleClientId(c.env)
+  if (!clientId) throw new ApiError(503, 'google_not_configured')
+  const { credential } = await readJson<{ credential: string }>(c)
+  if (!credential) throw new ApiError(400, 'missing_credential')
+  const nonce = getCookie(c, ONE_TAP_NONCE_COOKIE) ?? ''
+  deleteCookie(c, ONE_TAP_NONCE_COOKIE, { path: '/api/auth/google', secure: isProduction(c.env) })
+  const user = await googleSignIn(c, await verifyGoogleIdToken(credential, clientId, nonce))
   return c.json({ user: publicUser(user) })
 })
 
@@ -313,26 +306,29 @@ app.post('/api/generations', async (c) => {
   if (!Array.isArray(uploadIds) || uploadIds.length !== stylePhotoCount(style) || uploadIds.some((id) => typeof id !== 'string')) {
     throw new ApiError(400, 'invalid_upload')
   }
-  const uploads: UploadRow[] = []
-  for (const uploadId of uploadIds as string[]) {
-    const found = await db
-      .prepare('SELECT * FROM uploads WHERE id = ? AND user_id = ? AND expired_at IS NULL')
-      .bind(uploadId, user.id)
-      .first<UploadRow>()
-    if (!found) throw new ApiError(400, 'invalid_upload')
-    uploads.push(found)
-  }
+  // 前置只读查询（每张照片、进行中任务数、当天任务数、是否付过款）放进同一个 db.batch：一次 D1 往返，
+  // 原来是 3~5 次串行往返。查完按原顺序校验，报错优先级不变
+  const cap = settings.generationDailyCap
+  const needsCaptchaCheck = Boolean(turnstileSiteKey(c.env)) && user.role !== 'admin'
+  const photoIds = uploadIds as string[]
+  const results = await db.batch([
+    ...photoIds.map((uploadId) =>
+      db.prepare('SELECT * FROM uploads WHERE id = ? AND user_id = ? AND expired_at IS NULL').bind(uploadId, user.id),
+    ),
+    db.prepare(`SELECT COUNT(*) AS n FROM generations WHERE user_id = ? AND status IN ('queued', 'processing')`).bind(user.id),
+    ...(cap > 0 ? [generationsTodayStatement(db, nowIso())] : []),
+    ...(needsCaptchaCheck ? [paidOrderStatement(db, user.id)] : []),
+  ])
+  const firstRow = <T,>(index: number) => (results[index]?.results[0] as T | undefined) ?? null
+  const uploads = photoIds.map((_, index) => firstRow<UploadRow>(index))
+  if (uploads.some((found) => !found)) throw new ApiError(400, 'invalid_upload')
   const upload = uploads[0]!
   const secondUpload = uploads[1] ?? null
-  const active = await db
-    .prepare(`SELECT COUNT(*) AS n FROM generations WHERE user_id = ? AND status IN ('queued', 'processing')`)
-    .bind(user.id)
-    .first<{ n: number }>()
-  if ((active?.n ?? 0) >= MAX_ACTIVE_JOBS_PER_USER) throw new ApiError(429, 'too_many_active_jobs')
-  const cap = settings.generationDailyCap
-  if (cap > 0 && (await generationsToday(db, nowIso())) >= cap) throw new ApiError(429, 'daily_limit')
+  let next = photoIds.length
+  if ((firstRow<{ n: number }>(next++)?.n ?? 0) >= MAX_ACTIVE_JOBS_PER_USER) throw new ApiError(429, 'too_many_active_jobs')
+  if (cap > 0 && (firstRow<{ n: number }>(next++)?.n ?? 0) >= cap) throw new ApiError(429, 'daily_limit')
   // 免费用户（没有已付订单）提交生成要过 Turnstile，付费用户与管理员免验证；没配 TURNSTILE_SITE_KEY 时 verifyTurnstile 直接放行
-  if (turnstileSiteKey(c.env) && user.role !== 'admin' && !(await userHasPaidOrder(db, user.id))) {
+  if (needsCaptchaCheck && !firstRow(next++)) {
     await verifyTurnstile(c.env, body.turnstileToken, c.req.header('cf-connecting-ip'))
   }
   await rememberLocale(c.env, user, body.locale)
@@ -420,7 +416,7 @@ app.get('/api/generations/:id/video', async (c) => {
 // 不返回任何用户信息；不存在、已删除、已被下架都是 found:false，不区分原因
 app.get('/api/verify/:generationId', async (c) => {
   if (!site.aiMetadata.enabled) throw new ApiError(404, 'not_found')
-  await rateLimit(c.env.AUTH_LIMITER, `verify:${c.req.header('cf-connecting-ip') ?? 'local'}`)
+  await rateLimit(c.env.AUTH_LIMITER, `verify:${clientIp(c)}`)
   const id = c.req.param('generationId')
   const row = GENERATION_ID_PATTERN.test(id)
     ? await c.env.DB.prepare(`SELECT provider, created_at, completed_at FROM generations WHERE id = ? AND status = 'succeeded' AND removed_at IS NULL`)
@@ -529,8 +525,7 @@ app.post('/api/redeem', async (c) => {
   if (!code) throw new ApiError(400, 'invalid_code')
   await verifyTurnstile(c.env, body.turnstileToken, ip)
   const result = await redeemCode(c.env.DB, user.id, code)
-  const balance = await c.env.DB.prepare('SELECT credits FROM users WHERE id = ?').bind(user.id).first<number>('credits')
-  return c.json({ ...result, balance })
+  return c.json({ ...result, balance: await currentCredits(c.env.DB, user.id) })
 })
 
 app.post('/api/checkout', async (c) => {
@@ -660,8 +655,7 @@ app.post('/api/orders/:id/reconcile', async (c) => {
   if (!order) throw new ApiError(404, 'not_found')
   const status = await reconcileOrder(c.env, order, { minIntervalMs: 10_000 })
   const latest = await c.env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first<OrderRow>()
-  const credits = await c.env.DB.prepare('SELECT credits FROM users WHERE id = ?').bind(user.id).first<number>('credits')
-  return c.json({ reconcile: status, order: publicOrder(latest!), credits })
+  return c.json({ reconcile: status, order: publicOrder(latest!), credits: await currentCredits(c.env.DB, user.id) })
 })
 
 // mock 支付：模拟支付商回调，走与真实 webhook 完全相同的入账逻辑；amountCents 用于模拟部分退款。
@@ -830,9 +824,11 @@ app.post('/api/mock-payments/subscription', async (c) => {
 app.post('/api/t/visit', async (c) => {
   const device = deviceFromUserAgent(c.req.header('user-agent'))
   if (device === 'bot') return c.body(null, 204)
-  await rateLimit(c.env.AUTH_LIMITER, `visit:${c.req.header('cf-connecting-ip') ?? 'local'}`)
-  const body = await c.req.json<{ touch?: unknown }>().catch(() => ({ touch: undefined }))
-  const { source, medium } = classifyTouch(sanitizeTouch(body.touch), new URL(c.req.url).hostname)
+  await rateLimit(c.env.AUTH_LIMITER, `visit:${clientIp(c)}`)
+  // 请求体可能是坏 JSON，也可能是合法的 null / 数字：都按“没有来源信息”计数，不能抛 TypeError 变成 500
+  const body: unknown = await c.req.json().catch(() => null)
+  const touch = body && typeof body === 'object' ? (body as { touch?: unknown }).touch : undefined
+  const { source, medium } = classifyTouch(sanitizeTouch(touch), new URL(c.req.url).hostname)
   const country = c.req.header('cf-ipcountry')
   await c.env.DB.prepare(
     `INSERT INTO visit_stats (day, source, medium, country, device, visits) VALUES (?, ?, ?, ?, ?, 1)
@@ -990,19 +986,16 @@ app.delete('/api/account', async (c) => {
 app.post('/api/dev/subscription-grants', async (c) => {
   if (!isLocalDevRequest(c)) throw new ApiError(404, 'not_found')
   const user = requireUser(c)
-  const { days } = await readJson<{ days: number }>(c)
-  if (typeof days !== 'number' || !Number.isFinite(days) || days < 0) throw new ApiError(400, 'invalid_days')
+  const days = await readDays(c)
   const result = await grantDueSubscriptions(c.env, { now: Date.now() + days * 86400_000, userId: user.id })
-  const row = await c.env.DB.prepare('SELECT credits FROM users WHERE id = ?').bind(user.id).first<{ credits: number }>()
-  return c.json({ ...result, credits: row?.credits ?? 0 })
+  return c.json({ ...result, credits: (await currentCredits(c.env.DB, user.id)) ?? 0 })
 })
 
 // 本地 e2e：把当前用户的数据按“days 天后”执行一次保留期清理
 app.post('/api/dev/sweep', async (c) => {
   if (!isLocalDevRequest(c)) throw new ApiError(404, 'not_found')
   const user = requireUser(c)
-  const { days } = await readJson<{ days: number }>(c)
-  if (typeof days !== 'number' || !Number.isFinite(days) || days < 0) throw new ApiError(400, 'invalid_days')
+  const days = await readDays(c)
   return c.json(await sweepExpiredMedia(c.env, { now: Date.now() + days * 86400_000, userId: user.id }))
 })
 
@@ -1010,11 +1003,9 @@ app.post('/api/dev/sweep', async (c) => {
 app.post('/api/dev/expire-credits', async (c) => {
   if (!isLocalDevRequest(c)) throw new ApiError(404, 'not_found')
   const user = requireUser(c)
-  const { days } = await readJson<{ days: number }>(c)
-  if (typeof days !== 'number' || !Number.isFinite(days) || days < 0) throw new ApiError(400, 'invalid_days')
+  const days = await readDays(c)
   await c.env.DB.batch(expireStatements(c.env.DB, new Date(Date.now() + days * 86400_000).toISOString(), user.id))
-  const row = await c.env.DB.prepare('SELECT credits FROM users WHERE id = ?').bind(user.id).first<{ credits: number }>()
-  return c.json({ credits: row?.credits ?? 0 })
+  return c.json({ credits: (await currentCredits(c.env.DB, user.id)) ?? 0 })
 })
 
 // 本地 e2e：查看发件箱。本地 send_email binding 只模拟发送（不会真的发出），以发件箱记录为准
@@ -1131,6 +1122,23 @@ app.get('/media/shares/:shareId/:file{video|poster\\.jpg}', async (c) => {
   response.headers.set('X-Robots-Tag', 'noindex')
   return response
 })
+
+// 限流键用的客户端 IP：本地直连没有 cf-connecting-ip，统一记为 local
+function clientIp(c: { req: { header(name: string): string | undefined } }) {
+  return c.req.header('cf-connecting-ip') ?? 'local'
+}
+
+// 用户当前余额（积分变动后从库里重读，不用请求开始时的 user.credits）
+async function currentCredits(db: D1Database, userId: string) {
+  return db.prepare('SELECT credits FROM users WHERE id = ?').bind(userId).first<number>('credits')
+}
+
+// 本地 e2e 的“days 天后”参数：非负有限数
+async function readDays(c: Context<AppContext>) {
+  const { days } = await readJson<{ days: number }>(c)
+  if (typeof days !== 'number' || !Number.isFinite(days) || days < 0) throw new ApiError(400, 'invalid_days')
+  return days
+}
 
 // 记住用户最近使用的界面语言，交易邮件按它选择语言
 async function rememberLocale(env: Env, user: UserRow, locale: string | undefined) {

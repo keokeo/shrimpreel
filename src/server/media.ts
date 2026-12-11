@@ -10,6 +10,8 @@ function signingSecret(env: Env) {
   if (isProduction(env) && isWeakSessionSecret(secret)) {
     throw new ApiError(503, 'server_misconfigured', 'SESSION_SECRET is missing, shorter than 32 characters, or still the example value')
   }
+  // 开发环境也不能为空：空密钥会让 WebCrypto 抛出看不懂的 "Imported HMAC key length (0)"（队列任务无限重试、生成卡在 queued）
+  if (!secret) throw new ApiError(503, 'server_misconfigured', 'SESSION_SECRET is empty: copy .dev.vars.example to .dev.vars and set SESSION_SECRET')
   return secret
 }
 

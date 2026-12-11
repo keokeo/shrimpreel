@@ -2,7 +2,7 @@
 // - 周期推算：支付商没给周期时按付款时间加计费周期（按日历月加，1 月 31 日 + 1 个月 = 2 月底）
 // - 积分发放：每月发 credits_per_month，当期结束作废；年付每个月由 Cron 补发一次（grantDueSubscriptions）
 // - 查询与展示：账单页卡片、后台、注销和重复订阅的判断
-import { findPlan, type SubscriptionPlan } from '#/config/site'
+import type { SubscriptionPlan } from '#/config/site'
 import { ledgerStatements } from './credits'
 import { getOrderProvider } from './payments'
 import type { SubscriptionRef } from './payments/types'
@@ -105,10 +105,6 @@ export async function setCancelAtPeriodEnd(env: Env, user: UserRow, cancel: bool
     .bind(cancel ? 1 : 0, now, now, sub.id)
     .run()
   return { ...sub, cancel_at_period_end: cancel ? 1 : 0, state_at: now, updated_at: now }
-}
-
-export function planForSubscription(sub: Pick<SubscriptionRow, 'plan_id'>) {
-  return findPlan(sub.plan_id) ?? null
 }
 
 type DueRow = SubscriptionRow & { order_status: string | null }

@@ -7,10 +7,17 @@ type TurnstileApi = {
   remove: (widgetId: string) => void
 }
 
+// Turnstile 脚本挂在 window 上的全局对象（只在本文件使用，声明在这里替代各处的 as unknown as 断言）
+declare global {
+  interface Window {
+    turnstile?: TurnstileApi
+  }
+}
+
 const SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
 
 function loadScript(onReady: () => void) {
-  if ((window as unknown as { turnstile?: TurnstileApi }).turnstile) return onReady()
+  if (window.turnstile) return onReady()
   let script = document.querySelector<HTMLScriptElement>('script[data-turnstile]')
   if (!script) {
     script = document.createElement('script')
@@ -35,7 +42,7 @@ export function Turnstile({ siteKey, onToken, resetKey }: { siteKey: string; onT
     let cancelled = false
     onTokenRef.current(null)
     loadScript(() => {
-      const turnstile = (window as unknown as { turnstile?: TurnstileApi }).turnstile
+      const turnstile = window.turnstile
       if (cancelled || !turnstile || !ref.current) return
       widgetId = turnstile.render(ref.current, {
         sitekey: siteKey,
@@ -47,7 +54,7 @@ export function Turnstile({ siteKey, onToken, resetKey }: { siteKey: string; onT
     })
     return () => {
       cancelled = true
-      if (widgetId) (window as unknown as { turnstile?: TurnstileApi }).turnstile?.remove(widgetId)
+      if (widgetId) window.turnstile?.remove(widgetId)
     }
   }, [siteKey, resetKey, locale])
 
