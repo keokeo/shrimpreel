@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { defaultStyle } from '../../src/config/site'
 import { content } from '../e2e/helpers'
+import { isBlockedAnalyticsUrl } from './analytics-block'
 
 // 线上只读巡检（playwright.smoke.config.ts）：部署后确认页面能打开、开发与 mock 入口已关闭、未登录拿不到数据、
 // 安全响应头和 robots 符合环境。所有 POST 都是必然被拒的请求，不产生订单、积分或邮件。
@@ -10,6 +11,11 @@ const EXPECT = process.env.SMOKE_EXPECT ?? 'production'
 if (EXPECT !== 'production' && EXPECT !== 'staging') throw new Error('SMOKE_EXPECT 只能是 production 或 staging')
 // 只在本机用生产模式预览验证这套巡检时设为 1：预览没有真实支付商密钥，仍是 mock
 const ALLOW_MOCK = process.env.SMOKE_ALLOW_MOCK === '1'
+
+// 外部统计服务可能仍会记录带 bot 标识的访问，统一拦截巡检页面和弹窗的统计请求。
+test.beforeEach(async ({ context }) => {
+  await context.route((url) => isBlockedAnalyticsUrl(url.href), (route) => route.abort())
+})
 
 // 收集页面脚本错误（水合失败、chunk 加载失败都会落在这里）
 function watchErrors(page: Page) {
