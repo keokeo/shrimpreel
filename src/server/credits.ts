@@ -3,7 +3,7 @@ import { createId, nowIso } from './util'
 // 所有积分变动都走这里，流水、批次和余额在同一个 D1 batch（事务）里：
 // - 入账新建一个批次（credit_grants），可带到期时间；扣费按“先到期先扣”分配到批次上，明细记在 credit_allocations
 // - 分配完全在 SQL 里算（窗口函数），和扣减在同一个事务里，并发扣费不会超扣，也不需要重试
-// - idempotency_key 唯一：重复入账整个 batch 回滚（isUniqueConstraintError）
+// - idempotency_key 唯一：重复入账、扣费、回收整个 batch 回滚（isUniqueConstraintError；扣费和回收靠 duplicateKeyProbe 保证先于 CHECK 报出）
 // - 余额不足：credit_guard 的 CHECK 失败，整个 batch 回滚（isCheckConstraintError）
 // - users.credits 是批次 remaining 之和的缓存，每次变动后重算
 
@@ -51,6 +51,7 @@ export function ledgerStatements(db: D1Database, entry: LedgerEntry): D1Prepared
   }
   const amount = -entry.delta
   return [
+    duplicateKeyProbe(db, entry.idempotencyKey),
     ...expireStatements(db, now, entry.userId),
     ...allocateStatements(db, { userId: entry.userId, key: entry.idempotencyKey, amount, now }),
     db
@@ -72,6 +73,7 @@ export function clawbackStatements(
   const now = nowIso()
   const key = entry.idempotencyKey
   return [
+    duplicateKeyProbe(db, key),
     ...expireStatements(db, now, entry.userId),
     ...allocateStatements(db, {
       userId: entry.userId,
@@ -128,8 +130,6 @@ export function generationRefundStatements(db: D1Database, generationId: string,
   ]
 }
 
-// 作废到期批次的剩余积分：每个批次写一条 expire 流水，扣减缓存余额，remaining 置 0。
-// 不传 userId 时处理所有用户（Cron）；扣费前按用户处理，保证不会扣到已到期的批次
 // 订阅当期的周期被支付商校正（付款事件不带周期时先按付款时间推算）：把这张订单最新一个还没到期的订阅批次改到新的到期时间。
 // 只改到期时间不改数量，余额缓存不变。和订阅的 UPDATE 放进同一个 batch：订阅这次没更新（乱序事件被丢弃）时周期对不上，不改
 export function alignSubscriptionGrantStatement(
@@ -147,6 +147,8 @@ export function alignSubscriptionGrantStatement(
     .bind(entry.expiresAt, entry.orderId, now, entry.subscriptionId, entry.periodStart, entry.periodEnd)
 }
 
+// 作废到期批次的剩余积分：每个批次写一条 expire 流水，扣减缓存余额，remaining 置 0。
+// 不传 userId 时处理所有用户（Cron）；扣费前按用户处理，保证不会扣到已到期的批次
 export function expireStatements(db: D1Database, now: string, userId: string | null = null): D1PreparedStatement[] {
   const expiring = `remaining > 0 AND expires_at IS NOT NULL AND expires_at <= ?1 AND (?2 IS NULL OR user_id = ?2)`
   return [
@@ -194,6 +196,20 @@ function allocateStatements(
       )
       .bind(input.key),
   ]
+}
+
+// 幂等键已经用过时让整个 batch 以唯一键冲突失败，放在扣费 / 回收的第一条。
+// 没有它时，若原扣费的批次已被扣到 0，分配语句会挑到别的批次（或什么都不挑），随后的 UPDATE 把旧明细再减一次，
+// 先撞上 remaining >= 0 或 credit_guard 的 CHECK——重复请求被报成“余额不足”，refundOrder 据此抛错，
+// 支付商的重复退款通知变成 5xx 无限重试（tests/unit/regressions.test.ts）。
+// 键没用过时不插入任何行（不占 rowid，流水顺序不变）；用过时重插同一个 idempotency_key 触发 UNIQUE
+function duplicateKeyProbe(db: D1Database, key: string) {
+  return db
+    .prepare(
+      `INSERT INTO credit_ledger (id, user_id, delta, reason, ref_id, idempotency_key, note, created_at)
+       SELECT id || ':dup', user_id, delta, reason, ref_id, idempotency_key, note, created_at FROM credit_ledger WHERE idempotency_key = ?1`,
+    )
+    .bind(key)
 }
 
 function insertLedger(db: D1Database, entry: LedgerEntry, now: string) {

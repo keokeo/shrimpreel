@@ -269,39 +269,6 @@ export async function bonusAliasClaimed(db: D1Database, email: string, emailHash
   return Boolean(row?.claimed)
 }
 
-// 升级前已经领过注册赠送的老用户没有 bonus_email_hash（迁移拿不到加盐用的 SESSION_SECRET，没法回填）。
-// 这里按同一规则把存量 users.email 在 SQL 里规范化（小写、去 +tag、Gmail/Googlemail 去点）再比对，
-// 只看同域名、bonus_email_hash 为空、且流水里确实有 signup_bonus 的账户，防止老用户换别名再领一次
-export async function legacyBonusAliasExists(db: D1Database, email: string): Promise<boolean> {
-  const canonical = canonicalBonusEmail(email)
-  const at = canonical.lastIndexOf('@')
-  if (at <= 0) return false
-  const local = canonical.slice(0, at)
-  const domain = canonical.slice(at + 1)
-  const domains = domain === 'gmail.com' ? ['gmail.com', 'googlemail.com'] : [domain]
-  const hit = await db
-    .prepare(
-      `WITH c AS (
-         SELECT id,
-           lower(substr(email, 1, instr(email, '@') - 1)) AS l,
-           rtrim(lower(substr(email, instr(email, '@') + 1)), '.') AS d
-         FROM users
-         WHERE bonus_email_hash IS NULL AND instr(email, '@') > 1
-           AND rtrim(lower(substr(email, instr(email, '@') + 1)), '.') IN (?1, ?2)
-       )
-       SELECT 1 AS hit FROM c
-       WHERE (CASE WHEN c.d IN ('gmail.com', 'googlemail.com')
-                THEN replace(CASE WHEN instr(c.l, '+') > 0 THEN substr(c.l, 1, instr(c.l, '+') - 1) ELSE c.l END, '.', '')
-                ELSE CASE WHEN instr(c.l, '+') > 0 THEN substr(c.l, 1, instr(c.l, '+') - 1) ELSE c.l END
-              END) = ?3
-         AND EXISTS (SELECT 1 FROM credit_ledger WHERE user_id = c.id AND reason = 'signup_bonus')
-       LIMIT 1`,
-    )
-    .bind(domains[0], domains[1] ?? domains[0], local)
-    .first<{ hit: number }>()
-  return Boolean(hit)
-}
-
 // KV 只是加速与兜底，读写失败（限额、短暂故障）都不能让登录失败：读失败按“没有记录”处理，D1 计数和事务守卫照常生效
 async function readSignupIpStamps(kv: KVNamespace | undefined, ipHash: string): Promise<string | null> {
   if (!kv) return null
@@ -339,10 +306,10 @@ function parseRecentTimestamps(raw: string | null, minMs: number): number[] {
 }
 
 // 有过已付订单的用户视为付费用户（退款后不再算）
+export function paidOrderStatement(db: D1Database, userId: string) {
+  return db.prepare("SELECT 1 AS hit FROM orders WHERE user_id = ? AND status = 'paid' LIMIT 1").bind(userId)
+}
+
 export async function userHasPaidOrder(db: D1Database, userId: string): Promise<boolean> {
-  const hit = await db
-    .prepare("SELECT 1 AS hit FROM orders WHERE user_id = ? AND status = 'paid' LIMIT 1")
-    .bind(userId)
-    .first<{ hit: number }>()
-  return Boolean(hit)
+  return Boolean(await paidOrderStatement(db, userId).first<{ hit: number }>())
 }

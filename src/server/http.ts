@@ -30,8 +30,13 @@ export async function readJson<T>(c: Context<AppContext>): Promise<Partial<T>> {
   }
 }
 
+// 页码上限：OFFSET 超出 SQLite 整数范围时 D1 报 datatype mismatch（?page=99999999999999999999 → 500）。
+// 100 万页 × 每页 50 条远超任何列表的实际规模，钳到上限后照常返回空列表
+export const MAX_PAGE = 1_000_000
+
 export function pageParams(c: Context<AppContext>, pageSize = 50) {
-  const page = Math.max(1, Number.parseInt(c.req.query('page') ?? '1', 10) || 1)
+  const parsed = Number.parseInt(c.req.query('page') ?? '1', 10)
+  const page = Number.isFinite(parsed) && parsed >= 1 ? Math.min(parsed, MAX_PAGE) : 1
   return { limit: pageSize, offset: (page - 1) * pageSize, page }
 }
 

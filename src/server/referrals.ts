@@ -159,7 +159,8 @@ export async function referralSummary(db: D1Database, userId: string) {
 export function registerReferralAdminRoutes(routes: Hono<AppContext>) {
   routes.get('/referrals', async (c) => {
     const days = Number.parseInt(c.req.query('days') ?? '30', 10)
-    const since = days > 0 ? new Date(Date.now() - days * 86400_000).toISOString() : ''
+    // 0、负数或超过 100 年都按“全部时间”：超大天数会让 new Date() 变成 Invalid Date，toISOString 抛 RangeError（500）
+    const since = days > 0 && days <= 36_500 ? new Date(Date.now() - days * 86400_000).toISOString() : ''
     const db = c.env.DB
     const [leaders, recent, totals] = await db.batch([
       db
