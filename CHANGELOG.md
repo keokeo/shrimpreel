@@ -4,6 +4,27 @@ Notable changes to the template. Derived sites pick them up with `git merge` fro
 
 中文说明在每条下方。
 
+## 2026-12-17
+
+### Added: optional developer API keys and Remote MCP server (off by default)
+
+- New shared modules `src/server/api-keys.ts`, `src/server/mcp/*` (types, schema validator, security middleware, stateless Streamable HTTP transport, REST adapter, built-in `get_account_status` tool) and `src/server/developer-api.ts`; migration `0024_api_keys.sql` (`api_keys`, `api_key_daily_usage`, nullable `generations.api_key_id`). No new npm dependencies. See [docs/developer-api.md](docs/developer-api.md).
+- Switches in `src/config/site.ts`: `apiKeys` (`enabled: false`, `prefix: 'sr_live_'`, per-account key cap, per-key UTC daily credit limit, default scopes) and `mcp` (`enabled: false`, `docsUrl: null`). While both are off nothing changes: `/mcp` stays a 404 page, `/api/v1/*` and `/api/account/api-keys` return the same `404 not_found` as any unknown `/api` path, any `Authorization` header is rejected without a database lookup, the settings page has no API key panel and the data export has no `apiKeys` section.
+- Turned on, users create keys in `/dashboard/settings` (plaintext shown once, SHA-256 stored, unpaid accounts pass Turnstile on every create), call REST `/api/v1/*` and `POST /mcp` with `Authorization: Bearer`; keys never read the session cookie and session routes never accept keys. Query-string keys, foreign `Host`, cross-site `Origin`/`Sec-Fetch-Site` and oversized bodies (counted by bytes actually read) are rejected. Failed generations made through a key roll back that key's daily allowance for the UTC day the job was created; account deletion removes keys and usage.
+- Sites register their own tools in the new site-layer file `src/site/mcp-registry.ts` (empty in the template). `src/site/` is now part of the site layer in `scripts/sync-plan.mjs`, AGENTS.md and the `new-hot-site` / `sync-upstream` skills.
+- `src/server/credits.ts` `generationRefundStatements` gains one statement that only touches generations with an `api_key_id`; `src/server.ts` routes `/mcp` to Hono only when `site.mcp.enabled`; `wrangler.jsonc` / `wrangler.staging.jsonc` add `/mcp` to `assets.run_worker_first`; `/mcp` responses get `X-Robots-Tag: noindex`.
+
+Upgrading a site: merge upstream, run `npm run db:migrate:remote` for `0024_api_keys.sql`, and add the `apiKeys` and `mcp` blocks (copy them from the template, keep `enabled: false` unless you want the feature) to `site` in `src/config/site.ts`, otherwise typecheck fails. Keep `"/mcp"` in `run_worker_first` when resolving `wrangler.jsonc`.
+
+新增：可选的开发者 API Key 与 Remote MCP 底座（默认关闭）。
+- 新增共用模块 `src/server/api-keys.ts`、`src/server/mcp/*`（类型、参数校验、安全中间件、无状态 Streamable HTTP 传输层、REST 适配层、内置 `get_account_status` 工具）和 `src/server/developer-api.ts`；迁移 `0024_api_keys.sql`（`api_keys`、`api_key_daily_usage`、`generations.api_key_id` 可空列）。不新增 npm 依赖，说明见 [docs/developer-api.md](docs/developer-api.md)。
+- 开关在 `src/config/site.ts`：`apiKeys`（`enabled: false`、`prefix: 'sr_live_'`、每账号 Key 上限、每 Key 每 UTC 日积分上限、默认 scope）和 `mcp`（`enabled: false`、`docsUrl: null`）。两者都关时零行为变化：`/mcp` 仍是 404 页面，`/api/v1/*` 与 `/api/account/api-keys` 和其它未知 `/api` 路径一样返回 `404 not_found`，任何 `Authorization` 头不查库直接拒绝，设置页没有 API Key 面板，导出数据没有 `apiKeys` 一节。
+- 开启后用户在 `/dashboard/settings` 建 Key（明文只显示一次、库里只存 SHA-256、未付费账号每次新建都过 Turnstile），用 `Authorization: Bearer` 调 REST `/api/v1/*` 和 `POST /mcp`；Bearer 路由不读会话 Cookie，会话路由不认 Key。查询串传 Key、非白名单 `Host`、跨站 `Origin` / `Sec-Fetch-Site`、超限请求体（按实际读取字节计）都会被拒绝。经 Key 发起的生成失败退款时按任务创建当天（UTC）回退该 Key 的日额度；注销账号删除 Key 与用量。
+- 站点在新的站点层文件 `src/site/mcp-registry.ts` 注册自己的工具（模板里为空）。`src/site/` 已加入 `scripts/sync-plan.mjs`、AGENTS.md、`new-hot-site` 与 `sync-upstream` skill 的站点层清单。
+- `src/server/credits.ts` 的 `generationRefundStatements` 多一条只作用于带 `api_key_id` 的生成记录的语句；`src/server.ts` 只在 `site.mcp.enabled` 时把 `/mcp` 交给 Hono；`wrangler.jsonc`、`wrangler.staging.jsonc` 的 `assets.run_worker_first` 加 `/mcp`；`/mcp` 响应带 `X-Robots-Tag: noindex`。
+
+站点升级：合并 upstream，`npm run db:migrate:remote` 应用 `0024_api_keys.sql`，并在 `src/config/site.ts` 的 `site` 中补上 `apiKeys`、`mcp` 两段（从模板复制，不需要就保持 `enabled: false`），否则 typecheck 报错。解决 `wrangler.jsonc` 冲突时保留 `run_worker_first` 里的 `"/mcp"`。
+
 ## 2026-12-13
 
 ### Added: configurable default solo duration (`site.defaultDurationId`)

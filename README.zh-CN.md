@@ -121,7 +121,7 @@ npm run db:migrate:remote   # 模板新增了 migrations/ 时，部署前先应�
 - 同步计划用模板最新版的 `scripts/sync-plan.mjs`，列出：同步基线、模板的新提交、按层归类的改动（共用代码 / 站点层 / 站点已删除 / 依赖锁）、两边都改过的文件、站点改过的共用文件、新 migration、新增的 vars 和密钥。`--json` 输出机器可读结果。
 - 基线是 `git merge-base HEAD upstream/main`，只能用 `git merge` 同步。squash、rebase 或 cherry-pick 模板提交会让基线停在原地，下次计划会重复列出已合过的提交。
 - 合并提交信息末尾加一行 `Template-sync: <模板 commit sha>`（计划最后会打印），`git log --grep "Template-sync:"` 可以查历次同步。
-- 站点差异只放在 `src/config/site.ts`、`src/content/*`、`public/*`、`seed/`、`wrangler.jsonc` 和 `package.json` 的 `name`。其它文件和模板保持一致：共用代码的 bug 在模板里修，再合并到各站，不要只改一个站。
+- 站点差异只放在 `src/config/site.ts`、`src/content/*`、`src/site/*`、`public/*`、`seed/`、`wrangler.jsonc` 和 `package.json` 的 `name`。其它文件和模板保持一致：共用代码的 bug 在模板里修，再合并到各站，不要只改一个站。
 - 这些文件冲突时，保留站点自己的值，同时接受模板新增的键；文案缺键时 typecheck 会报错。
 - 模板改了 `wrangler.staging.jsonc` 时，站点里会出现“修改/删除”冲突，用 `git rm wrangler.staging.jsonc` 解决。
 
@@ -240,6 +240,7 @@ SMOKE_BASE_URL=https://video-template-staging.<子域名>.workers.dev SMOKE_EXPE
 3. **营销页构建期预渲染**（`src/server/prerender.ts`、`scripts/build-release.mjs`、`scripts/local-worker.mjs`）。`npm run build:release` 构建后在本地 workerd（不访问 Cloudflare 账户）把首页、定价、指南、文章和条款页渲染一遍，存成带 `__SR_CSP_NONCE__` / `__SR_CONSENT_DEFAULT__` 占位符的 `dist/client/__prerender/*.html`。请求仍由 Worker 返回（`assets.run_worker_first` 含 `/__prerender/*`，`html_handling: none`），www→根域和去尾斜杠 301、正式域以外 noindex、安全头、每次请求的 CSP nonce、地区同意默认值和 PVUV 爬虫上报都保留，只是把 React SSR 换成读模板。`vite dev` 和普通 `npm run build` 没有模板，自动回到 SSR。
 4. **单 Cron 错峰与免费版防爆**（`src/server/cron.ts`）。唯一的 `*/5 * * * *` 按 UTC 分钟分派：每次补投卡住任务；5/20/35/50 分加清理与对账；10/25/40/55 分加通知重试和健康检查；整点加媒体留存和备份。`D1_BACKUP_MODE=time-travel` 不做每日全库导出，改为依赖 D1 Time Travel（免费版建议）。两个队列消费者（含死信）每批一条。
 5. **SEO/GEO 校验与 Schema**：`/pricing` 输出 `WebPage` → `Service` → `OfferCatalog` → `Offer`（不用 `Product`，省略 `eligibleQuantity`，只有 `WebPage` 带 `inLanguage`；文案在内容文件的 `pricing.schema`）。只有正式 HTTPS 主域上 sitemap 里的页面不带 `X-Robots-Tag: noindex`，www/http 跳根域的 301 也不带。`npm run seo:check` 新增逐节点 JSON-LD 校验、定价页结构、`FAQPage` 问答与 SSR 可见正文一致、hreflang 目标、带查询参数页面的 canonical，以及 `--production` 下的规范化跳转。Cloudflare Web Analytics（`cfBeaconToken`）只在正式 HTTPS 域名加载；Clarity 仍是可选（`clarityId`）。
+6. **可选的开发者 API Key 与 Remote MCP**（`src/server/api-keys.ts`、`src/server/mcp/*`，迁移 `0024_api_keys.sql`），默认关闭（`site.apiKeys.enabled`、`site.mcp.enabled`）。开启后用户在设置页创建 Bearer Key（明文只显示一次、库里只存 SHA-256、每把 Key 有 UTC 日积分上限），从脚本、Cursor、Claude 调 REST `/api/v1/*` 和无状态 Streamable HTTP 端点 `POST /mcp`。站点在 `src/site/mcp-registry.ts` 注册工具，模板内置 `get_account_status`。关闭时所有路由的表现与没有这套代码时一致。说明见 [docs/developer-api.md](docs/developer-api.md)。
 
 ## 关键设计
 
@@ -466,7 +467,8 @@ e2e 覆盖（81 个用例）：
 src/config/site.ts      每个词要改的配置
 src/content/            中英文文案
 src/routes/             页面（{-$locale} 为可选语言前缀，admin/ 为后台）
-src/server/             API：auth、credits、orders、payments/、video/、jobs（队列、死信与 Cron）、alerts（健康检查告警）、admin、seo、retention、takedown、moderation、turnstile、email（发件箱）、notifications（业务事件 → 邮件）、settings（运营设置）、probes（测试连接）、csp（内容安全策略）、client-error（前端错误上报）
+src/server/             API：auth、credits、orders、payments/、video/、jobs（队列、死信与 Cron）、alerts（健康检查告警）、admin、seo、retention、takedown、moderation、turnstile、email（发件箱）、notifications（业务事件 → 邮件）、settings（运营设置）、probes（测试连接）、csp（内容安全策略）、client-error（前端错误上报）、api-keys 与 mcp/（可选开发者 API，默认关闭）
+src/site/               站点自己的服务端扩展，如 mcp-registry.ts（/mcp 与 /api/v1 的工具表）
 migrations/             D1 迁移
 containers/postprocess/ 成片后处理容器：C2PA 签名、封面和预览；配置 `POSTPROCESS_URL` 与 `POSTPROCESS_AUTH_TOKEN` 后 Worker 会调用，见部署说明
 seed/templates/         生成用的模板源视频

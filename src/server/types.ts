@@ -112,6 +112,7 @@ export interface GenerationRow {
   shared_at: string | null
   consent_at: string | null // 生成时用户勾选同意的时间（旧数据为空）
   consent_text: string | null // 当时服务端取的同意文案原文
+  api_key_id?: string | null // API / MCP 生成时的 Key（网页端为 NULL，0024 迁移）
 }
 
 export interface UploadRow {

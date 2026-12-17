@@ -45,6 +45,10 @@ const QUERIES = {
     FROM takedown_requests WHERE reporter_user_id = ?1 ORDER BY created_at`,
   emails: `SELECT template, to_email AS toEmail, subject, status, created_at AS createdAt, sent_at AS sentAt
     FROM email_outbox WHERE user_id = ?1 ORDER BY created_at`,
+  // 开发者 API Key 只导出元数据：不含 key_hash（明文从不落库）
+  apiKeys: `SELECT id, name, key_prefix AS keyPrefix, scopes, daily_credit_limit AS dailyCreditLimit,
+      created_at AS createdAt, last_used_at AS lastUsedAt, revoked_at AS revokedAt
+    FROM api_keys WHERE user_id = ?1 ORDER BY created_at`,
 } as const
 
 type Row = Record<string, unknown>
@@ -64,12 +68,14 @@ export async function exportUserData(env: Env, userId: string) {
   // 一次 batch 读出，各部分是同一时刻的快照
   const results = await env.DB.batch<Row>(names.map((name) => env.DB.prepare(QUERIES[name]).bind(userId)))
   const sections = Object.fromEntries(names.map((name, i) => [name, results[i]!.results.map(expandJson)])) as Record<keyof typeof QUERIES, Row[]>
-  const { account, ...rest } = sections
+  const { account, apiKeys, ...rest } = sections
   return {
     exportedAt: nowIso(),
     site: { name: site.brandName, url: `https://${site.domain}`, contact: site.supportEmail },
     account: account[0] ?? null,
     ...rest,
+    // 没开启 API Key、也没有历史 Key 的站点不多出这一节，导出内容与以前一致
+    ...(site.apiKeys.enabled || apiKeys.length ? { apiKeys } : {}),
   }
 }
 

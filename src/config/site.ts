@@ -205,6 +205,27 @@ export const site = {
   // CSP 是否仅上报（Report-Only）。上线观察 [csp] 日志无误报后改为 false 即可切到强制执行 Content-Security-Policy
   cspReportOnly: true as boolean,
 
+  // 开发者 API Key（Bearer，src/server/api-keys.ts）：默认关闭。关闭时 /api/account/api-keys 与 /api/v1/* 返回 404，
+  // 设置页不显示 API Key 面板，任何 Authorization 头都按无效 Key 401。开启后用户可在设置页建 Key，用 REST /api/v1/* 和 /mcp 的需 Key 工具。
+  // prefix 要匹配 /^[a-z0-9]+_live_$/（日志脱敏按这个形态打码）；defaultScopes 是新建 Key 的权限，站点注册的工具声明了 scope 就要加进来；
+  // maxActivePerUser 是每个账号的活跃 Key 上限；每把 Key 每个 UTC 自然日最多花 dailyCreditLimit 积分（默认值 / 用户可调的上限）
+  apiKeys: {
+    enabled: false as boolean,
+    prefix: 'sr_live_',
+    maxActivePerUser: 5,
+    defaultDailyCreditLimit: 20,
+    maxDailyCreditLimit: 1000,
+    defaultScopes: ['account:read'] as readonly string[],
+  },
+
+  // Remote MCP 服务（无状态 Streamable HTTP，POST /mcp，src/server/mcp/*）：默认关闭，关闭时 /mcp 和以前一样是 404 页面。
+  // 工具在 src/site/mcp-registry.ts 注册（模板内置 get_account_status）；需要 Key 的工具还要同时开启 apiKeys。
+  // docsUrl：接入文档地址（站内路径或完整 URL），GET /mcp 的提示和设置页会链接过去；null 不显示
+  mcp: {
+    enabled: false as boolean,
+    docsUrl: null as string | null,
+  },
+
   // SEO 文章（指南），按展示顺序排列。slug 是根路径：/<slug> 与 /zh/<slug>；正文在 src/content/<locale>.ts 的 articles[key]。
   // 新增文章：这里加一项，各语言 content 的 articles 补同名 key（缺了 typecheck 会报错）。
   // trend、howTo 两篇被首页直接链接，不要删。related 不填时推荐其余文章里最近更新的。

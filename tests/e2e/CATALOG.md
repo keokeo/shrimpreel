@@ -31,6 +31,7 @@
 | `src/server/attribution.ts`、`src/lib/consent.ts` | `attribution` |
 | `src/server/seo.ts`、`src/server/prerender.ts`、`src/server.ts`、`src/content/*`、`src/config/site.ts`、页面路由和布局 | `seo`、`security-headers`（`src/server.ts` 是全站入口，收尾时跑完整 e2e） |
 | `dashboard/` 页 | `data-management`、`settings`、`share` |
+| `src/server/api-keys.ts`、`src/server/mcp/`、`src/server/developer-api.ts`、`src/site/mcp-registry.ts`、`site.apiKeys` / `site.mcp` | `developer-api`、`security-headers`（开启后的行为由单元测试覆盖，见“只由单元测试覆盖”） |
 
 只改文档、`scripts/` 或单元测试时不用跑 e2e。
 
@@ -189,6 +190,11 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - `security-headers.spec.ts` › `CSP 报告接口：不要求同源、只回 204，超大或非 JSON 报告直接丢弃`
   - 只有 CSP 报告接口豁免同源校验，其他写接口仍返回 403。
 - 线上开关由 smoke 巡检覆盖，见下文“部署后巡检”。
+
+### 可选开发者 API 默认关闭
+
+- `developer-api.spec.ts` › `开发者 API 默认关闭：/mcp 是 404 页面，/api/v1 与 Key 管理接口 404，设置页不显示 API Key 面板`
+  - 经完整 Worker 入口访问：`GET /mcp` 是 HTML 404 页面且不带 `Allow`，`POST /mcp` 的 `tools/list` 与 POST 到未知页面路径的响应一致（不进 MCP 协议层）；带 Bearer 的 `/api/v1/*` 与未知 `/api` 路径同样返回 `404 not_found`（不泄露 401）；登录用户访问 Key 管理接口 404，设置页没有 API Key 面板。站点开启开关后此用例跳过。
 
 ### 登录跳转
 
@@ -372,6 +378,7 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - 成片下载：服务商返回的成片超过大小上限时不写 R2，没有 Content-Length 时边读边计数（`output-download.test.ts`）。
 - 运维：D1 导出的 SQL 转义与备份文件命名（`backup.test.ts`）；付款即时通知按 webhook 地址识别 Telegram、飞书、Discord，报错里不带地址（`chat-notify.test.ts`）。
 - 手机传图的中转对象：照片上传超过 10 分钟没被取走时 `/take` 立即 410 并删除（不等 Cron）；只删上传超过 20 分钟的 `handoff/` 对象，分页列出（`handoff.test.ts`）；Cron 每个 5 分钟档都清理（`maintenance-sweep.test.ts`）。
+- 开发者 API Key 与 Remote MCP（默认关闭，开启后的行为）：Key 明文只出现一次、库里只存 SHA-256、活跃 Key 原子上限（并发 8 把只放行 5 把）、吊销与注销即时失效、封禁 403、导出不含哈希；Cookie 与 Bearer 互不认；查询串传 Key（含百分号编码）400；未付费、已退款、吊销重建的账号新建 Key 都要过 Turnstile；鉴权后被封或 Key 被吊销时扣费整批回滚（`changes() = 1`），超出日额度回滚（`api-keys.test.ts`）。MCP 握手与版本协商、站点工具注册与 handler 回调、`api_key_required` / `insufficient_scope`、JSON-RPC 错误码与批量、通知和客户端 Response 202、SSE 协商、chunked 与伪造 `Content-Length` 的请求体按实际字节 413、Host / Origin / `Sec-Fetch-Site` 防 DNS rebinding、底层异常 503 且日志打码（`mcp-transport.test.ts`）。默认关闭时各路由与未知路径的响应逐字节一致、失败退款按任务创建当天回退 Key 日额度（跨 UTC 零点）、共用层不 import 站点层且不含来源站点字样（`developer-api.test.ts`）。
 - 其他：告警阈值与时间桶（`alerts.test.ts`）、归因解析与 CSV 公式注入（`attribution.test.ts`）、归因 Cookie 在同意后才写入、拒绝时删除（`attribution-consent.test.ts`）、GA4 同意与撤回（`consent.test.ts`）、错误与 CSP 报告的脱敏（`client-error.test.ts`、`csp.test.ts`）。
 
 ## 未覆盖
@@ -397,5 +404,6 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 | D1 备份的线上 Cron 与恢复 | 模板不部署；本地只能用 `/api/dev/backup` 触发 | `backup.test.ts`；本地做过一次导出 → `scripts/restore-d1.mjs` 恢复的往返核对 | 热词站上线后确认 R2 每天有新文件，按 README 演练一次恢复 |
 | 付款即时通知的真实发送 | 需要真实的 Telegram、飞书或 Discord webhook | `chat-notify.test.ts` 按各平台文档构造请求 | 热词站配置 webhook 后付一单测试款 |
 | 移动端视口、Firefox 和 Safari | 只跑 Desktop Chrome，控制运行时间 | 无 | 按需加 project |
+| 开启开发者 API Key / Remote MCP 后的浏览器与真实客户端流程（设置页建 Key、复制配置、Cursor / Claude 接入） | 模板默认关闭，e2e 只验证关闭时零行为变化 | `api-keys.test.ts`、`mcp-transport.test.ts` 在开启状态下覆盖接口与协议层 | 第一个开启该功能的派生站补 e2e，并用真实 MCP 客户端接一次 |
 | 线上真实域名巡检 | 模板不部署 | smoke 巡检已在本地生产模式跑通 | 第一个热词站上线后执行 |
 | 注册赠送防刷的真实 IP 与 Google 注册 | e2e 用 dev 登录、本机地址，不带 `cf-connecting-ip`，IP 层不生效；模板默认 `signupBonusCredits` 为 0 | `anti-abuse.test.ts` 在 `node:sqlite` 上跑全部迁移验证四层 | 开了注册赠送的站点上线后看后台新用户的积分与 Workers Logs 的 `signup bonus withheld` |
