@@ -417,6 +417,12 @@ A health check (`src/server/alerts.ts`) runs on the 5-minute Cron. When a thresh
   - Emails are masked, URLs lose credentials, query and hash, and stacks keep the first 6 frames. Each distinct error is reported once per page, at most 5 per page, and the endpoint is rate-limited per IP. Cross-origin `Script error.` is ignored.
   - Production code is bundled, so stack traces point at minified line/column numbers. To map them to source or aggregate alerts, swap the sending code for an SDK such as Sentry (and allow it in `connect-src` in `csp.ts`).
 
+## Tool Registry (tool-suite sites)
+
+Sites with several tool pages list them once, in `src/site/tool-registry.ts`. One `defineTool({...})` manifest with `status: 'live'` gives a page at `/<slug>` in every locale (H1, direct answer, specs, FAQ, related tools, plus the widget registered in `src/site/tool-components.tsx`), a card on the home page tool directory, live tool counts, related links, sitemap entries with `lastmod`, a line in the `## Tools` section of llms.txt, and meta plus `WebApplication` / `FAQPage` / `BreadcrumbList` JSON-LD built from the same object. Content pages (`defineContentPage`) join the sitemap, llms.txt and the orphan check. Counts are never hard-coded: `{{TOOL_COUNT}}` and friends work in `site.seo.llmsFacts`.
+
+`validateRegistry` (run by `npm test` and `npm run registry:check`) fails on bad or duplicate slugs, invalid dates, fewer than 3 FAQs on a live tool, broken or non-live `related` / `hubCategories`, orphan pages, missing translations and configurable forbidden claims (with negations such as "uses no AI" allowed), and checks that the real sitemap, llms.txt, visible FAQs, FAQPage JSON-LD and rendered tool counts match the manifests word for word. Long titles and descriptions outside 120–160 characters are warnings. The template registers only its home tool and existing pages, so its pages and sitemap are unchanged. See [docs/tool-registry.md](docs/tool-registry.md) (in Chinese).
+
 ## Testing
 
 ```bash
@@ -426,6 +432,7 @@ npm run test:e2e    # Playwright: run npm run seed:local first; reuses a dev ser
 E2E_PORT=3200 npx playwright test tests/e2e/payments.spec.ts tests/e2e/smoke.spec.ts   # only the specs related to a change, see the "改哪里跑哪些" (which specs to run) table in tests/e2e/CATALOG.md
 E2E_PORT=3200 npm run test:e2e   # use another port when 3000 is taken
 npm run seo:check   # needs the dev server running; writes its report to .tmp/seo-check/
+npm run registry:check   # Tool Registry gate (structure, references, orphans, translations, forbidden claims); exits 1 on errors
 SMOKE_BASE_URL=https://<domain> npm run test:smoke   # read-only production smoke, see "Deploying to Cloudflare"
 SANDBOX_PROVIDER=dodo E2E_PORT=3200 npm run test:sandbox   # real test-mode checkout (dodo, waffo or stripe); needs test credentials in .dev.vars, not run in CI
 ```
@@ -468,7 +475,8 @@ src/config/site.ts      per-site config
 src/content/            English and Chinese copy (one chunk per locale)
 src/routes/             pages ({-$locale} is the optional locale prefix, admin/ is the admin)
 src/server/             API: auth, credits, orders, payments/, video/, jobs (queue, dead letters, Cron), alerts, admin, seo, retention, takedown, moderation, turnstile, email (outbox), notifications (events → email), settings (runtime settings), probes (connection tests), csp, client-error, api-keys and mcp/ (optional developer API, off by default)
-src/site/               per-site server extensions, e.g. mcp-registry.ts (tools for /mcp and /api/v1)
+src/registry/           Tool Registry: defineTool / defineContentPage, queries and counts, same-source meta and JSON-LD, sitemap and llms.txt lines, the consistency gate
+src/site/               per-site extensions: mcp-registry.ts (tools for /mcp and /api/v1), tool-registry.ts (the site's tools and pages), tool-components.tsx (tool widgets)
 migrations/             D1 migrations
 containers/postprocess/ post-processing container: C2PA signing, cover and preview, optionally called by the Worker when `POSTPROCESS_URL` and `POSTPROCESS_AUTH_TOKEN` are configured
 seed/templates/         source videos for generation

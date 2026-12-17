@@ -17,7 +17,7 @@ description: 在 ShrimpReel 派生出的站点仓库里，把一句话热词需�
 
 - `src/config/site.ts`
 - `src/content/*.ts`
-- `src/site/*`（站点自己的服务端扩展，如 `mcp-registry.ts` 注册的 MCP / REST 工具；新词站一般不用动）
+- `src/site/*`（站点自己的扩展：`mcp-registry.ts` 注册的 MCP / REST 工具；`tool-registry.ts` 的工具与页面清单，文案取自 `src/content/en.ts`，单工具的新词站一般不用动，工具套装站按 `docs/tool-registry.md` 加工具；`tool-components.tsx` 的工具组件）
 - `public/*`（`public/_headers` 除外）
 - `seed/templates/*`
 - `wrangler.jsonc`、`package.json` 的 `name`、`wrangler.staging.jsonc`（都由脚手架改或删）

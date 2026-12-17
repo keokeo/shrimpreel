@@ -619,6 +619,23 @@ export function en(s: S) {
       faqTitle: 'FAQ',
       otherStyles: `More ${k} styles`,
     },
+    // 工具目录与工具页（Tool Registry，src/site/tool-registry.ts）。工具的名字、描述、FAQ 写在 manifest 里；
+    // 数量一律由 registry 实时计算后传进来，这里不写死数字。categories 的键 = registry 的分类
+    tools: {
+      directoryEyebrow: 'Tools',
+      directoryTitle: `All ${b} tools`,
+      count: (n: number) => `${n} ${n === 1 ? 'tool' : 'tools'}`,
+      categories: { video: 'Video tools' } as Record<string, string>,
+      seeAll: 'See all',
+      specs: 'At a glance',
+      input: 'Input',
+      output: 'Output',
+      limits: 'Limits',
+      price: 'Price',
+      free: 'Free',
+      faqTitle: 'FAQ',
+      related: 'Related tools',
+    },
     errors: {
       unauthorized: 'Please sign in first.',
       insufficient_credits: 'Not enough credits for this length.',

@@ -5,6 +5,7 @@ import { Faq, faqJsonLd } from '#/components/Faq'
 import { Generator } from '#/components/Generator'
 import { HolidaySnow } from '#/components/HolidaySnow'
 import { Pricing } from '#/components/Pricing'
+import { ToolDirectory } from '#/components/ToolPage'
 import { VideoCard } from '#/components/VideoCard'
 import { LocalLink } from '#/components/ui'
 import { DISPLAY_STYLES, STYLES, articlePath, featuredStyle, findStyle, formatPrice, site, styleLandingArticle } from '#/config/site'
@@ -414,6 +415,8 @@ function Home() {
       </section>
 
       {/* Pricing */}
+      {/* 工具卡片墙：Tool Registry 有上线的子工具时才渲染，模板默认不出现 */}
+      <ToolDirectory />
       <section id="pricing" className="scroll-mt-20 border-t border-line bg-bg-soft/60 py-20">
         <div className="container-page">
           <div className="mx-auto mb-12 max-w-2xl text-center">

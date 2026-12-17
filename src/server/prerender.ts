@@ -12,15 +12,26 @@
 // 只用相对路径带扩展名的 import：scripts/build-release.mjs 用 Node 直接加载本文件
 import { ARTICLES, LOCALES, localePath } from '../config/site.ts'
 import type { Consent } from '../lib/consent.ts'
+import { entryPath, getRenderableTools } from '../registry/queries.ts'
+import { siteToolRegistry } from '../site/tool-registry.ts'
 
 export const PRERENDER_PREFIX = '/__prerender/'
 export const NONCE_PLACEHOLDER = '__SR_CSP_NONCE__'
 export const CONSENT_PLACEHOLDER = '__SR_CONSENT_DEFAULT__'
 export const PRERENDER_HEADER = 'X-Prerendered'
 
-// 首页、定价、指南及文章、三份条款，各语言一份。/contact、/report、/verify 带表单或动态状态，保留运行时 SSR。
+// 首页、定价、指南及文章、三份条款、Tool Registry 里上线的工具和 hub 页，各语言一份。/contact、/report、/verify 带表单或动态状态，保留运行时 SSR。
 // 站点新增纯营销页时加进这里（tests/unit/prerender.test.ts 核对它们都是 sitemap 里的公开页）
-const MARKETING_PATHS = ['/', '/pricing', '/guides', ...ARTICLES.map((article) => `/${article.slug}`), '/terms-of-service', '/privacy-policy', '/refund-policy']
+const MARKETING_PATHS = [
+  '/',
+  '/pricing',
+  '/guides',
+  ...ARTICLES.map((article) => `/${article.slug}`),
+  '/terms-of-service',
+  '/privacy-policy',
+  '/refund-policy',
+  ...getRenderableTools(siteToolRegistry).map(entryPath),
+]
 
 export const PRERENDER_PATHS: readonly string[] = [...new Set(MARKETING_PATHS.flatMap((path) => LOCALES.map((locale) => localePath(locale, path))))]
 const PRERENDER_SET = new Set(PRERENDER_PATHS)
