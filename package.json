@@ -17,6 +17,7 @@
     "test:smoke": "playwright test -c playwright.smoke.config.ts",
     "test:sandbox": "playwright test -c playwright.sandbox.config.ts",
     "seo:check": "node scripts/seo-check.mjs",
+    "registry:check": "node scripts/registry-check.mjs",
     "seo:indexnow": "node scripts/indexnow.mjs",
     "cf:types": "wrangler types --strict-vars=false",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",

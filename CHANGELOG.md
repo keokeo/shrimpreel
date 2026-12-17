@@ -6,6 +6,23 @@ Notable changes to the template. Derived sites pick them up with `git merge` fro
 
 ## 2026-12-17
 
+### Added: Tool Registry (single source of truth) and presentation consistency gate
+
+- New shared library `src/registry/*`: `defineTool()` / `defineContentPage()` / `defineRegistry()` with typed manifests and runtime validation; queries and counts (`getLiveTools`, `getLiveHubs`, `getLivePages`, `getToolsByCategory`, `getHubTools`, `resolveRelatedTools`, `buildSearchIndex`); same-source meta, `FAQPage`, `WebApplication`, `BreadcrumbList` and hub `CollectionPage` builders; sitemap entries, llms.txt `## Tools` / `## Pages` lines and `{{TOOL_COUNT}}`-style variables; `validateRegistry()` with slug, length, FAQ, reference, orphan, translation and forbidden-claim checks plus sitemap / llms.txt / FAQ JSON-LD / tool count consistency checks. No new npm dependencies. See [docs/tool-registry.md](docs/tool-registry.md).
+- New site-layer files `src/site/tool-registry.ts` (`siteTools` for tools and hubs — the template ships a hub and a tool as `draft` examples — and `buildSiteRegistry(copy)`, which adds the home tool and the existing public pages with copy taken from the content files) and `src/site/tool-components.tsx` (empty). `src/components/ToolPage.tsx` renders live tools and hubs at `/<slug>` through `src/routes/{-$locale}/$slug.tsx` and a home page tool directory; content files gain a `tools` block.
+- `src/server/seo.ts` appends live registry tools and hubs to `PUBLIC_PATHS` and the sitemap (lastmod = `updatedAt`), adds a `## Tools` section to llms.txt when there are any, appends non-legal registry content pages missing from `## Pages` (the template gains a Contact line), and renders `{{TOOL_COUNT}}` etc. in `site.seo.llmsFacts`. `src/server/prerender.ts` prerenders tool pages.
+- `npm run registry:check` prints the manifest-level gate; `npm test` runs it plus the artifact comparisons (`registry.test.ts`, `registry-site.test.ts`, `registry-pages.test.ts`).
+
+Upgrading a site: merge upstream; `src/site/tool-registry.ts` arrives with the template's defaults, which read the site's own copy, articles and settings, so nothing else is required. If the site added public pages of its own, register them with `defineContentPage` or `npm test` reports the sitemap mismatch.
+
+新增：Tool Registry（单一数据源）与展示一致性门禁。
+- 新增共用库 `src/registry/*`：带类型和运行时校验的 `defineTool()` / `defineContentPage()` / `defineRegistry()`；查询与计数（`getLiveTools`、`getLiveHubs`、`getLivePages`、`getToolsByCategory`、`getHubTools`、`resolveRelatedTools`、`buildSearchIndex`）；同源的 meta、`FAQPage`、`WebApplication`、`BreadcrumbList` 和 hub 的 `CollectionPage`；sitemap 条目、llms.txt 的 `## Tools` / `## Pages` 行和 `{{TOOL_COUNT}}` 等变量；`validateRegistry()` 检查 slug、长度、FAQ、引用、孤儿页、翻译和红线词，并比对 sitemap、llms.txt、FAQ JSON-LD 和工具数。不新增 npm 依赖，说明见 [docs/tool-registry.md](docs/tool-registry.md)。
+- 新增站点层文件 `src/site/tool-registry.ts`（`siteTools` 登记子工具和 hub，模板里是一个 hub 和一个工具的 `draft` 示例；`buildSiteRegistry(copy)` 加上首页工具和现有公开页，文案取自 content）和 `src/site/tool-components.tsx`（为空）。`src/components/ToolPage.tsx` 经 `src/routes/{-$locale}/$slug.tsx` 渲染上线的工具和 hub 页，并提供首页工具卡片墙；文案文件新增 `tools` 段。
+- `src/server/seo.ts` 把上线的工具和 hub 追加进 `PUBLIC_PATHS` 和 sitemap（lastmod = `updatedAt`），有工具时 llms.txt 多一个 `## Tools` 段，`## Pages` 末尾追加 registry 里尚未列出的非法务内容页（模板多了一行 Contact），`site.seo.llmsFacts` 支持 `{{TOOL_COUNT}}` 等变量。`src/server/prerender.ts` 预渲染工具页。
+- `npm run registry:check` 输出 manifest 层门禁报告；`npm test` 另外比对生成物（`registry.test.ts`、`registry-site.test.ts`、`registry-pages.test.ts`）。
+
+站点升级：合并 upstream 即可，`src/site/tool-registry.ts` 带着模板默认内容进来，它读取站点自己的文案、文章和配置。站点自己加过公开页的，用 `defineContentPage` 登记，否则 `npm test` 会报 sitemap 不一致。
+
 ### Added: optional developer API keys and Remote MCP server (off by default)
 
 - New shared modules `src/server/api-keys.ts`, `src/server/mcp/*` (types, schema validator, security middleware, stateless Streamable HTTP transport, REST adapter, built-in `get_account_status` tool) and `src/server/developer-api.ts`; migration `0024_api_keys.sql` (`api_keys`, `api_key_daily_usage`, nullable `generations.api_key_id`). No new npm dependencies. See [docs/developer-api.md](docs/developer-api.md).

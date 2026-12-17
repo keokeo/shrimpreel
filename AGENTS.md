@@ -34,6 +34,13 @@
 - 文案里的关键词、品牌、天数等从 `site` 读取，不写死。
 - 不编造评价、使用人数和划线原价：`anchorPriceCents` 只填真实卖过的价格。首页可选区块（`problem`、`withWithout`、`specs`）设为 `null` 就不渲染。
 
+## Tool Registry
+
+- 工具页、hub 页和公开内容页只在 `src/site/tool-registry.ts` 登记（`defineTool` / `defineContentPage`），用法见 [docs/tool-registry.md](docs/tool-registry.md)。页面、卡片墙、工具数、相关内链、sitemap、llms.txt 和 JSON-LD 都从它生成：不要在组件、文案或 llms 事实句里写死工具数（用 `getLiveTools().length`、`getHubTools().length` 或 `{{TOOL_COUNT}}`），也不要另写一份 FAQ 或 JSON-LD。
+- `src/registry/*` 和 `src/site/tool-registry.ts` 只能用带 `.ts` 扩展名的相对 import、不能写 JSX 和 enum：`src/server/prerender.ts` 与 `scripts/registry-check.mjs` 用 Node 直接加载它们。`src/site/tool-registry.ts` 只能 `import type` 文案（首页工具和内容页的文案经 `buildSiteRegistry(copy)` 传入），否则英文文案会被打进每种语言的页面包。
+- 新增公开页时同时登记到 registry 和 `src/server/seo.ts` 的 `BUILTIN_PATHS`（工具和 hub 页由 registry 自动追加）；`tests/unit/registry-site.test.ts` 核对 sitemap 与 registry 一致。
+- 工具页渲染的上线条目每种非默认语言都要有 `translations`，红线词规则写在 `registryGate`。PR 前跑 `npm run registry:check`（`npm test` 已包含同样的检查和生成物比对）。
+
 ## 数据库
 
 - 迁移放在 `migrations/`，按 `000N_<snake_case>.sql` 递增编号，不修改已发布的迁移。部署前 `npm run db:migrate:remote`；`npm run doctor` 会报告远端未应用的迁移。

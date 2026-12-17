@@ -2,6 +2,8 @@ import { Hono } from 'hono'
 import { ARTICLES, DEFAULT_LOCALE, LOCALES, STYLES, formatPrice, localePath, sellingPlans, site, stylePhotoCount } from '#/config/site'
 import type { Style, StyleDuration } from '#/config/site'
 import { absoluteUrl, loadContent } from '#/lib/i18n'
+import { buildLlmsPageLines, buildLlmsToolLines, entryPath, findRenderableTool, getRenderableTools, registryTemplateVars, renderTemplateVars } from '#/registry/index'
+import { buildSiteRegistry, sitePageDates, siteToolRegistry } from '#/site/tool-registry'
 import { normalizeHostname } from './config-health'
 import type { AppContext } from './types'
 import { isIndexable } from './util'
@@ -18,8 +20,12 @@ export function isSeoPath(pathname: string) {
 
 const ARTICLE_PATHS = ARTICLES.map((article) => `/${article.slug}`)
 
-// 可被索引的公开页面（账户、结账、后台页都带 noindex，不进 sitemap）
-export const PUBLIC_PATHS = ['/', '/pricing', '/guides', '/contact', '/report', ...(site.aiMetadata.enabled ? ['/verify'] : []), '/privacy-policy', '/terms-of-service', '/refund-policy', ...ARTICLE_PATHS]
+// 可被索引的公开页面（账户、结账、后台页都带 noindex，不进 sitemap）。
+// Tool Registry（src/site/tool-registry.ts）里上线的工具和 hub 由工具模板渲染，追加在后面；
+// tests/unit/registry-site.test.ts 核对 sitemap 的路径集合 = registry 的上线条目
+const BUILTIN_PATHS = ['/', '/pricing', '/guides', '/contact', '/report', ...(site.aiMetadata.enabled ? ['/verify'] : []), '/privacy-policy', '/terms-of-service', '/refund-policy', ...ARTICLE_PATHS]
+export const REGISTRY_TOOL_PATHS = getRenderableTools(siteToolRegistry).map(entryPath)
+export const PUBLIC_PATHS = [...new Set([...BUILTIN_PATHS, ...REGISTRY_TOOL_PATHS])]
 
 const PUBLIC_PAGE_PATHS = new Set(PUBLIC_PATHS.flatMap((path) => LOCALES.map((locale) => localePath(locale, path))))
 const PRIVATE_PAGE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:account|dashboard|admin|checkout|sign-in|phone-upload|v)(?:\/|$)/i
@@ -58,11 +64,14 @@ seoRoutes.use('*', async (c, next) => {
   applyIndexingHeaders(c.res.headers, c.env, new URL(c.req.url), c.res.status)
 })
 
-// lastmod 按页面取：文章用各自的 updatedAt，/guides 随最新文章变化，其余页面用 site.seo.updatedAt
+// lastmod 与 registry 的 updatedAt 同源：上线的工具和 hub 取 manifest，内容页（含指南、文章和派生站自加的页面）取 sitePageDates，
+// 都不需要加载文案。首页和没登记的路径用 site.seo.updatedAt（首页工具的 updatedAt 也是它）
 function lastModified(path: string) {
-  const article = ARTICLES.find((a) => `/${a.slug}` === path)
-  if (article) return article.updatedAt
-  if (path === '/guides') return [site.seo.updatedAt, ...ARTICLES.map((a) => a.updatedAt)].sort().at(-1)!
+  if (path === '/') return site.seo.updatedAt
+  const slug = path.slice(1)
+  const tool = findRenderableTool(siteToolRegistry, slug)
+  if (tool) return tool.updatedAt
+  if (Object.hasOwn(sitePageDates, slug)) return sitePageDates[slug]!
   return site.seo.updatedAt
 }
 
@@ -115,6 +124,8 @@ seoRoutes.get('/llms.txt', async (c) => {
   const link = (title: string, path: string, note?: string) => `- [${title}](${absoluteUrl(path)})${note ? `: ${note}` : ''}`
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
   const { upload, retention } = site
+  // 完整 registry（首页工具、内容页）用默认语言的文案组装，与下面的 Pages 段同源
+  const siteRegistry = buildSiteRegistry(en)
 
   const styleName = (style: Style) => en.styles[style.id as keyof typeof en.styles].name
   const styleNames = STYLES.map(styleName)
@@ -152,8 +163,14 @@ seoRoutes.get('/llms.txt', async (c) => {
     'If a render fails, the credits are refunded automatically.',
     retention.outputDays > 0 ? `Finished videos are kept for ${retention.outputDays} days.` : 'Finished videos are kept until the user deletes them.',
     'An account is required; users sign in with Google.',
-    ...site.seo.llmsFacts,
+    // 事实句可以用 {{TOOL_COUNT}}、{{HUB_COUNT}}、{{PAGE_COUNT}}、{{CATEGORY_COUNT}}，按 registry 实时计数替换
+    ...site.seo.llmsFacts.map((fact) => renderTemplateVars(fact, registryTemplateVars(siteRegistry))),
   ]
+  const origin = absoluteUrl('/')
+  // Registry 段：上线的子工具和 hub 进 ## Tools；registry 里还没写进下面 Pages / Guides 的非法务内容页追加到 ## Pages 末尾
+  const toolLines = buildLlmsToolLines(siteRegistry, origin)
+  const listedPaths = ['/', '/pricing', '/guides', ...ARTICLE_PATHS]
+  const extraPageLines = buildLlmsPageLines(siteRegistry, origin, listedPaths)
 
   const lines = [
     `# ${site.brandName}`,
@@ -164,11 +181,13 @@ seoRoutes.get('/llms.txt', async (c) => {
     '',
     ...facts.map((fact) => `- ${fact}`),
     '',
+    ...(toolLines.length > 0 ? ['## Tools', '', ...toolLines, ''] : []),
     '## Pages',
     '',
     link(en.meta.homeTitle, '/', en.meta.homeDescription),
     link(en.meta.pricingTitle, '/pricing', en.meta.pricingDescription),
     link(en.guides.metaTitle, '/guides', en.guides.description),
+    ...extraPageLines,
     '',
     '## Guides',
     '',

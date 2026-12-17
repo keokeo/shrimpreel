@@ -32,6 +32,7 @@
 | `src/server/seo.ts`、`src/server/prerender.ts`、`src/server.ts`、`src/content/*`、`src/config/site.ts`、页面路由和布局 | `seo`、`security-headers`（`src/server.ts` 是全站入口，收尾时跑完整 e2e） |
 | `dashboard/` 页 | `data-management`、`settings`、`share` |
 | `src/server/api-keys.ts`、`src/server/mcp/`、`src/server/developer-api.ts`、`src/site/mcp-registry.ts`、`site.apiKeys` / `site.mcp` | `developer-api`、`security-headers`（开启后的行为由单元测试覆盖，见“只由单元测试覆盖”） |
+| `src/registry/`、`src/site/tool-registry.ts`、`src/site/tool-components.tsx`、`src/components/ToolPage.tsx` | `seo`（模板默认没有上线的子工具，工具页的渲染与一致性由单元测试覆盖，见“只由单元测试覆盖”） |
 
 只改文档、`scripts/` 或单元测试时不用跑 e2e。
 
@@ -379,6 +380,7 @@ e2e 跑在本地 dev server 上，支付、视频、审核服务商都是 mock�
 - 运维：D1 导出的 SQL 转义与备份文件命名（`backup.test.ts`）；付款即时通知按 webhook 地址识别 Telegram、飞书、Discord，报错里不带地址（`chat-notify.test.ts`）。
 - 手机传图的中转对象：照片上传超过 10 分钟没被取走时 `/take` 立即 410 并删除（不等 Cron）；只删上传超过 20 分钟的 `handoff/` 对象，分页列出（`handoff.test.ts`）；Cron 每个 5 分钟档都清理（`maintenance-sweep.test.ts`）。
 - 开发者 API Key 与 Remote MCP（默认关闭，开启后的行为）：Key 明文只出现一次、库里只存 SHA-256、活跃 Key 原子上限（并发 8 把只放行 5 把）、吊销与注销即时失效、封禁 403、导出不含哈希；Cookie 与 Bearer 互不认；查询串传 Key（含百分号编码）400；未付费、已退款、吊销重建的账号新建 Key 都要过 Turnstile；鉴权后被封或 Key 被吊销时扣费整批回滚（`changes() = 1`），超出日额度回滚（`api-keys.test.ts`）。MCP 握手与版本协商、站点工具注册与 handler 回调、`api_key_required` / `insufficient_scope`、JSON-RPC 错误码与批量、通知和客户端 Response 202、SSE 协商、chunked 与伪造 `Content-Length` 的请求体按实际字节 413、Host / Origin / `Sec-Fetch-Site` 防 DNS rebinding、底层异常 503 且日志打码（`mcp-transport.test.ts`）。默认关闭时各路由与未知路径的响应逐字节一致、失败退款按任务创建当天回退 Key 日额度（跨 UTC 零点）、共用层不 import 站点层且不含来源站点字样（`developer-api.test.ts`）。
+- Tool Registry 与展示一致性门禁：manifest 结构（slug、日期、价格、翻译）、计数与查询（排除 hub / 草稿 / 下线）、相关工具补足规则、同源 meta / FAQPage / WebApplication / BreadcrumbList、sitemap 与 llms.txt 生成、引用完整性、孤儿页、红线词正反例（`registry.test.ts`）；站点自己的 registry 与实际 sitemap（含 lastmod）、llms.txt、首页 FAQ、收录白名单、预渲染列表逐字一致，内容页都有路由，`npm run registry:check` 可用 Node 加载（`registry-site.test.ts`）；把示例工具套装并进站点 registry 后，工具页 / hub 页 / 首页卡片墙的实际渲染（H1、直接答案、可见 FAQ、规格、相关工具、工具数）与 head 里的 JSON-LD、sitemap 各语言条目、llms.txt `## Tools` 段一致（`registry-pages.test.ts`）。
 - 其他：告警阈值与时间桶（`alerts.test.ts`）、归因解析与 CSV 公式注入（`attribution.test.ts`）、归因 Cookie 在同意后才写入、拒绝时删除（`attribution-consent.test.ts`）、GA4 同意与撤回（`consent.test.ts`）、错误与 CSP 报告的脱敏（`client-error.test.ts`、`csp.test.ts`）。
 
 ## 未覆盖

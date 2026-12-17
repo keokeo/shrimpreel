@@ -417,6 +417,12 @@ SMOKE_BASE_URL=https://video-template-staging.<子域名>.workers.dev SMOKE_EXPE
   - 日志里邮箱打码，URL 去掉账号密码、query 和 hash，堆栈只留前 6 行；同一页面同一个错误只报一次，每页最多 5 条，接口按 IP 限流。跨域脚本的 `Script error.` 不报。
   - 线上是打包后的代码，堆栈对应压缩文件的行列号；需要还原源码位置或聚合告警时，可以把发送部分换成 Sentry 等平台的 SDK（记得在 `csp.ts` 的 `connect-src` 里放行）。
 
+## Tool Registry（工具套装站）
+
+一个站有多个工具页时，工具只在 `src/site/tool-registry.ts` 登记一次。加一条 `status: 'live'` 的 `defineTool({...})`，就得到各语言的 `/<slug>` 页面（H1、直接答案、规格、FAQ、相关工具，以及 `src/site/tool-components.tsx` 里登记的交互组件）、首页工具卡片墙里的卡片、实时工具数、相关内链、带 lastmod 的 sitemap 条目、llms.txt `## Tools` 段的一行，以及从同一个对象生成的 meta 和 `WebApplication` / `FAQPage` / `BreadcrumbList` JSON-LD。内容页（`defineContentPage`）参与 sitemap、llms.txt 和孤儿页检查。数量不写死，`site.seo.llmsFacts` 里可以用 `{{TOOL_COUNT}}` 等变量。
+
+`validateRegistry`（`npm test` 和 `npm run registry:check` 都会跑）拦截 slug 不合法或重复、日期不合法、上线工具 FAQ 少于 3 条、`related` / `hubCategories` 指向不存在或未上线的条目、孤儿页、缺翻译和站点配置的红线宣称（“uses no AI”这类否定说法放行），并核对实际的 sitemap、llms.txt、可见 FAQ、FAQPage JSON-LD 和页面上的工具数与 manifest 逐字一致。标题过长、描述不在 120–160 字符只出 warning。模板只登记了首页工具和现有页面，页面和 sitemap 与之前相同。详见 [docs/tool-registry.md](docs/tool-registry.md)。
+
 ## 测试
 
 ```bash
@@ -426,6 +432,7 @@ npm run test:e2e    # Playwright：需要先 npm run seed:local；会复用已�
 E2E_PORT=3200 npx playwright test tests/e2e/payments.spec.ts tests/e2e/smoke.spec.ts   # 只跑和改动相关的 spec，对照表见 tests/e2e/CATALOG.md 的“改哪里跑哪些”
 E2E_PORT=3200 npm run test:e2e   # 3000 被其它程序占用时换端口
 npm run seo:check   # 需要 dev server 在跑；报告写到 .tmp/seo-check/
+npm run registry:check   # Tool Registry 门禁（结构、引用、孤儿页、翻译、红线词），有 error 时退出码为 1
 SMOKE_BASE_URL=https://<domain> npm run test:smoke   # 线上只读巡检，见“部署到 Cloudflare”
 SANDBOX_PROVIDER=dodo E2E_PORT=3200 npm run test:sandbox   # 支付商 test 模式真实收银台（dodo、waffo 或 stripe），需要 .dev.vars 里的 test 凭据，不进 CI
 ```
@@ -468,7 +475,8 @@ src/config/site.ts      每个词要改的配置
 src/content/            中英文文案
 src/routes/             页面（{-$locale} 为可选语言前缀，admin/ 为后台）
 src/server/             API：auth、credits、orders、payments/、video/、jobs（队列、死信与 Cron）、alerts（健康检查告警）、admin、seo、retention、takedown、moderation、turnstile、email（发件箱）、notifications（业务事件 → 邮件）、settings（运营设置）、probes（测试连接）、csp（内容安全策略）、client-error（前端错误上报）、api-keys 与 mcp/（可选开发者 API，默认关闭）
-src/site/               站点自己的服务端扩展，如 mcp-registry.ts（/mcp 与 /api/v1 的工具表）
+src/registry/           Tool Registry：defineTool / defineContentPage、查询与计数、同源 meta 与 JSON-LD、sitemap 与 llms.txt 条目、一致性门禁
+src/site/               站点自己的扩展：mcp-registry.ts（/mcp 与 /api/v1 的工具表）、tool-registry.ts（本站的工具和页面清单）、tool-components.tsx（工具页的交互组件）
 migrations/             D1 迁移
 containers/postprocess/ 成片后处理容器：C2PA 签名、封面和预览；配置 `POSTPROCESS_URL` 与 `POSTPROCESS_AUTH_TOKEN` 后 Worker 会调用，见部署说明
 seed/templates/         生成用的模板源视频

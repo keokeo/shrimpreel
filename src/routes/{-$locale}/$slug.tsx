@@ -4,6 +4,7 @@ import { Sparkles } from 'lucide-react'
 import { ArticleCards } from '#/components/ArticleCards'
 import { faqJsonLd, FaqList } from '#/components/Faq'
 import { Generator } from '#/components/Generator'
+import { ToolPageView, toolPageHead } from '#/components/ToolPage'
 import { HolidaySnow } from '#/components/HolidaySnow'
 import { Breadcrumbs, formatDay, LocalLink } from '#/components/ui'
 import { VideoCard } from '#/components/VideoCard'
@@ -12,21 +13,28 @@ import { DISPLAY_STYLES, STYLES, findArticle, findStyle, relatedArticles, site, 
 import type { ArticleContent } from '#/content/en'
 import { absoluteUrl, getContent, localeFromParam, pageHead, useContent, useLocale, useLocalePath } from '#/lib/i18n'
 import { articleJsonLd, breadcrumbJsonLd, jsonLdScript } from '#/lib/seo'
+import { findRenderableTool } from '#/registry/index'
+import { siteToolRegistry } from '#/site/tool-registry'
 
-// SEO 文章：slug 来自 site.articles。非文章 slug 不参与匹配，这样 /zh 会落到中文首页而不是被当成 slug
+type SlugData = { article: Article; toolSlug: null } | { article: null; toolSlug: string }
+
+// SEO 文章（slug 来自 site.articles）和 Tool Registry 里上线的工具 / hub 页（src/site/tool-registry.ts，首页工具除外）。
+// 其他 slug 不参与匹配，这样 /zh 会落到中文首页而不是被当成 slug。两者的 slug 不会重复：文章也登记在 registry 里，门禁核对唯一性
 export const Route = createFileRoute('/{-$locale}/$slug')({
   params: {
-    parse: (raw) => (findArticle(raw.slug) ? raw : false),
+    parse: (raw) => (findArticle(raw.slug) || findRenderableTool(siteToolRegistry, raw.slug) ? raw : false),
   },
-  loader: ({ params }) => {
+  loader: ({ params }): SlugData => {
     const article = findArticle(params.slug)
-    if (!article) throw notFound()
-    return { article }
+    if (article) return { article, toolSlug: null }
+    if (findRenderableTool(siteToolRegistry, params.slug)) return { article: null, toolSlug: params.slug }
+    throw notFound()
   },
   head: ({ params, loaderData }) => {
     if (!loaderData) return {}
-    const { article } = loaderData
     const locale = localeFromParam(params.locale)
+    if (loaderData.toolSlug !== null) return toolPageHead(locale, loaderData.toolSlug)
+    const { article } = loaderData
     const c = getContent(locale)
     const text: ArticleContent = c.articles[article.key]
     const path = `/${article.slug}`
@@ -69,7 +77,9 @@ function breadcrumbItems(c: ReturnType<typeof getContent>, title: string, path: 
 }
 
 function ArticleRoute() {
-  const { article } = Route.useLoaderData()
+  const data = Route.useLoaderData()
+  if (data.toolSlug !== null) return <ToolPageView key={data.toolSlug} slug={data.toolSlug} />
+  const { article } = data
   // key 按文章区分：站内从一个落地页跳到另一个时组件会被复用，不重建的话预选风格和生成器状态会沿用上一页
   return isLanding(article) ? <StyleLandingPage key={article.slug} article={article} /> : <ArticlePage article={article} />
 }
