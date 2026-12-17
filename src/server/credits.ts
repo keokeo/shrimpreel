@@ -125,6 +125,21 @@ export function generationRefundStatements(db: D1Database, generationId: string,
          WHERE id = (SELECT user_id ${refundable})`,
       )
       .bind(generationId),
+    // API / MCP 生成（api_key_id 非空）同时回退该 Key 的每日积分熔断额度：按任务创建当天（substr(created_at, 1, 10)）回退，
+    // 跨 UTC 零点失败时退回前一天的账本、不占当天额度；网页端生成 api_key_id 为 NULL，影响 0 行。
+    // 重复退款时上面的流水幂等键冲突、整批回滚，这里不会被减两次
+    db
+      .prepare(
+        `UPDATE api_key_daily_usage
+         SET credits_used = MAX(0, credits_used - (SELECT credits_cost FROM generations WHERE id = ?1)),
+             updated_at = ?2
+         WHERE (key_id, utc_day) = (
+           SELECT api_key_id, substr(created_at, 1, 10)
+           FROM generations
+           WHERE id = ?1 AND status = 'failed' AND refunded = 1 AND api_key_id IS NOT NULL
+         )`,
+      )
+      .bind(generationId, now),
   ]
 }
 

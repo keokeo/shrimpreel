@@ -41,7 +41,9 @@ export default {
       const demo = await handleDemoVideoRequest(request, env, pathname)
       if (demo) return withSecurityHeaders(demo, env, url)
     }
-    const toHono = pathname.startsWith('/api/') || pathname.startsWith('/media/') || pathname.startsWith('/i/') || isSeoPath(pathname)
+    // /mcp 只在站点开启 Remote MCP（site.mcp.enabled）时交给 Hono；默认关闭时和以前一样走页面 404
+    const toHono =
+      (pathname === '/mcp' && site.mcp.enabled) || pathname.startsWith('/api/') || pathname.startsWith('/media/') || pathname.startsWith('/i/') || isSeoPath(pathname)
     // 页面统一无尾斜杠：/pricing/ → 301 /pricing（TanStack 默认 307，不传递权重）
     if (!toHono && pathname.length > 1 && pathname.endsWith('/') && (request.method === 'GET' || request.method === 'HEAD')) {
       url.pathname = pathname.replace(/\/+$/, '') || '/'

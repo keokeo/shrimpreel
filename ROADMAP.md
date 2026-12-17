@@ -9,6 +9,8 @@
   - e2e：`npm run test:e2e`（64 个用例全部通过，2026-10-24）。
   - SEO：`npm run seo:check`（20 个页面 0 error）。
   - 支付商 sandbox（2026-10-21，`SANDBOX_WEBHOOK=1`，经隧道收真实 webhook）：Dodo 付款、拒付、部分退款 3 个用例通过，订阅用例的首付、激活、积分和门户通过，取消续费因 test 密钥缺 Subscriptions 写入返回 403；Waffo 付款、拒付和订阅 3 个用例全部通过。
+- 可选开发者 API Key 与 Remote MCP 底座（2026-12-17，来自已上线派生站，去掉站点品牌与业务工具，0 新增依赖）：`api-keys.ts`、`mcp/*`、`developer-api.ts`，迁移 `0024_api_keys.sql`，站点层工具表 `src/site/mcp-registry.ts`，说明见 `docs/developer-api.md`。默认关闭（`site.apiKeys.enabled`、`site.mcp.enabled`），关闭时路由、设置页与导出均与之前一致（`developer-api.test.ts` 核对）；开启后的 Key 生命周期、MCP 协议层与安全防护由 `api-keys.test.ts`、`mcp-transport.test.ts` 覆盖。
+  - 未验证：模板不部署，开启后的线上行为（真实 MCP 客户端接入、Workers 上的 `timingSafeEqual`、限流绑定）随第一个开启该功能的派生站观察；e2e 只覆盖默认关闭。
 - 生产模块回流（2026-11-28，来自跑在 Workers 免费版上的热词站，均已去掉站点品牌与业务硬编码）：
   - Waffo 改用官方 SDK `@waffo/pancake-ts`，商户退款保留签名适配（`waffo-refund.ts`），`npm run dev:waffo`。
   - 注册赠送 4 层防刷（`anti-abuse.ts`，迁移 `0020_anti_abuse.sql`）：临时邮箱、规范化邮箱去重、同网段 24 小时上限、免费用户生成前 Turnstile。

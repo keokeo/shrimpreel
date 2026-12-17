@@ -46,7 +46,7 @@ git status --short
 | 层 | 处理 |
 | --- | --- |
 | 共用代码 | `git checkout --theirs -- <文件>`。站点改过的共用文件按第 1 步的结论处理 |
-| 站点层（`site.ts`、`src/content/*`、`public/*`、`seed/`、`wrangler.jsonc`、`package.json`） | 手工合并：保留站点的值（品牌、关键词、域名、价格、文案、资源名和 id、vars 的值），接受模板新增的键、字段、函数和类型。`package.json` 只保留站点的 `name`。站点换过的图片和视频冲突时保留站点的（`git checkout --ours`） |
+| 站点层（`site.ts`、`src/content/*`、`src/site/*`、`public/*`、`seed/`、`wrangler.jsonc`、`package.json`） | 手工合并：保留站点的值（品牌、关键词、域名、价格、文案、资源名和 id、vars 的值），接受模板新增的键、字段、函数和类型。`package.json` 只保留站点的 `name`。站点换过的图片和视频冲突时保留站点的（`git checkout --ours`） |
 | 站点已删除（`wrangler.staging.jsonc`） | `git rm wrangler.staging.jsonc` |
 | 依赖锁（`package-lock.json`） | `git checkout --theirs -- package-lock.json`，然后 `npm install`，再 `git add package-lock.json` |
 

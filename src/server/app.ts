@@ -6,6 +6,7 @@ import { safeRedirectPath } from '#/lib/redirect'
 import { GENERATION_ID_PATTERN } from '#/lib/xmp'
 import { exportFileName, exportUserData } from './account-export'
 import { adminRoutes } from './admin'
+import { apiKeyRoutes } from './api-keys'
 import { runHealthCheck } from './alerts'
 import { bonusEmailHash, userHasPaidOrder } from './anti-abuse'
 import { backupDatabase } from './backup'
@@ -16,6 +17,7 @@ import { normalizedUrlOrigin } from './config-health'
 import { clawbackStatements, expireStatements, ledgerStatements } from './credits'
 import { consentText } from './consent'
 import { CSP_REPORT_PATH, summarizeCspReports } from './csp'
+import { developerApi, isApiV1Path, mcpGate, restV1Gate } from './developer-api'
 import { exchangeGoogleCode, googleAuthRedirect, googleClientId, googleOAuthConfig, verifyGoogleIdToken } from './google'
 import { publicGeneration, publicOrder, rateLimit, readJson, requireUser, pageParams } from './http'
 import { enqueueJob, failGeneration, handleDeadLetter, handleVideoJob } from './jobs'
@@ -77,9 +79,12 @@ app.onError((error, c) => {
 
 // CSRF：有副作用的请求必须同源（webhook 除外，它们有各自的签名校验；CSP 报告和前端错误上报由浏览器发出，
 // 不一定带 Origin，只写日志）
+// /api/v1/*（开发者 REST API，site.apiKeys.enabled 开启时）只认 Authorization: Bearer，绝不加载会话 Cookie：
+// 同源与 Origin 校验交给 developer-api.ts 的门控（与 /mcp 同一套）。关闭时按普通 /api 路径处理，行为与以前一致
 app.use('/api/*', async (c, next) => {
   const method = c.req.method
-  const external = c.req.path.startsWith('/api/webhooks/') || c.req.path === CSP_REPORT_PATH || c.req.path === CLIENT_ERROR_PATH
+  const external =
+    c.req.path.startsWith('/api/webhooks/') || c.req.path === CSP_REPORT_PATH || c.req.path === CLIENT_ERROR_PATH || isApiV1Path(c.req.path)
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !external) {
     const origin = c.req.header('origin')
     const reqOrigin = origin ? normalizedUrlOrigin(origin) : null
@@ -89,6 +94,11 @@ app.use('/api/*', async (c, next) => {
   c.set('user', external ? null : await loadSessionUser(c))
   await next()
 })
+
+// 可选的 Remote MCP（/mcp）与 REST（/api/v1/*）：默认关闭时 404；开启后做 query 传 Key、Host、Origin / Sec-Fetch-Site 校验与私有响应头
+app.use('/api/v1', restV1Gate)
+app.use('/api/v1/*', restV1Gate)
+app.use('/mcp', mcpGate)
 
 app.get('/api/health', (c) => c.json({ ok: true, time: nowIso() }))
 
@@ -960,6 +970,9 @@ app.delete('/api/account', async (c) => {
   await db.batch([
     db.prepare('DELETE FROM generations WHERE user_id = ?').bind(user.id),
     db.prepare('DELETE FROM uploads WHERE user_id = ?').bind(user.id),
+    // 开发者 API Key：注销后立即失效，用量账本一并删除（未开启 API Key 的站点影响 0 行）
+    db.prepare('DELETE FROM api_key_daily_usage WHERE key_id IN (SELECT id FROM api_keys WHERE user_id = ?)').bind(user.id),
+    db.prepare('DELETE FROM api_keys WHERE user_id = ?').bind(user.id),
     db.prepare('DELETE FROM email_outbox WHERE user_id = ?').bind(user.id),
     ...clawbackStatements(db, {
       userId: user.id,
@@ -1093,6 +1106,9 @@ app.post('/api/dev/backup', async (c) => {
 
 // ---------- Admin ----------
 
+app.route('/api/account/api-keys', apiKeyRoutes)
+app.route('/api/v1', developerApi.restApp)
+app.route('/mcp', developerApi.mcpApp)
 app.route('/api/admin', adminRoutes)
 app.route('/api/handoff', handoffRoutes)
 app.route('/', seoRoutes)

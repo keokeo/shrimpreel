@@ -23,7 +23,7 @@ export const PUBLIC_PATHS = ['/', '/pricing', '/guides', '/contact', '/report', 
 
 const PUBLIC_PAGE_PATHS = new Set(PUBLIC_PATHS.flatMap((path) => LOCALES.map((locale) => localePath(locale, path))))
 const PRIVATE_PAGE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:account|dashboard|admin|checkout|sign-in|phone-upload|v)(?:\/|$)/i
-const PRIVATE_RESOURCE = /^\/(?:api|media|i)(?:\/|$)/
+const PRIVATE_RESOURCE = /^\/(?:api|mcp|media|i)(?:\/|$)/
 
 // 响应级收录保护（src/server.ts 的 withSecurityHeaders 统一调用）：只有正式 HTTPS 主域上、已列入 sitemap 的公开页可以收录；
 // 其余（staging、workers.dev、本地、私有路由、4xx/5xx、不在 sitemap 里的 HTML）一律加 X-Robots-Tag: noindex。
