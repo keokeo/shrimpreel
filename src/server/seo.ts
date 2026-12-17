@@ -2,8 +2,8 @@ import { Hono } from 'hono'
 import { ARTICLES, DEFAULT_LOCALE, LOCALES, STYLES, formatPrice, localePath, sellingPlans, site, stylePhotoCount } from '#/config/site'
 import type { Style, StyleDuration } from '#/config/site'
 import { absoluteUrl, loadContent } from '#/lib/i18n'
-import { buildLlmsPageLines, buildLlmsToolLines, entryPath, findTool, getRenderableTools, registryTemplateVars, renderTemplateVars } from '#/registry/index'
-import { buildSiteRegistry, siteToolRegistry } from '#/site/tool-registry'
+import { buildLlmsPageLines, buildLlmsToolLines, entryPath, findRenderableTool, getRenderableTools, registryTemplateVars, renderTemplateVars } from '#/registry/index'
+import { buildSiteRegistry, sitePageDates, siteToolRegistry } from '#/site/tool-registry'
 import { normalizeHostname } from './config-health'
 import type { AppContext } from './types'
 import { isIndexable } from './util'
@@ -64,13 +64,14 @@ seoRoutes.use('*', async (c, next) => {
   applyIndexingHeaders(c.res.headers, c.env, new URL(c.req.url), c.res.status)
 })
 
-// lastmod 按页面取：文章用各自的 updatedAt，/guides 随最新文章变化，registry 工具用 manifest 的 updatedAt，其余页面用 site.seo.updatedAt
+// lastmod 与 registry 的 updatedAt 同源：上线的工具和 hub 取 manifest，内容页（含指南、文章和派生站自加的页面）取 sitePageDates，
+// 都不需要加载文案。首页和没登记的路径用 site.seo.updatedAt（首页工具的 updatedAt 也是它）
 function lastModified(path: string) {
-  const article = ARTICLES.find((a) => `/${a.slug}` === path)
-  if (article) return article.updatedAt
-  if (path === '/guides') return [site.seo.updatedAt, ...ARTICLES.map((a) => a.updatedAt)].sort().at(-1)!
-  const tool = path === '/' ? undefined : findTool(siteToolRegistry, path.slice(1))
+  if (path === '/') return site.seo.updatedAt
+  const slug = path.slice(1)
+  const tool = findRenderableTool(siteToolRegistry, slug)
   if (tool) return tool.updatedAt
+  if (Object.hasOwn(sitePageDates, slug)) return sitePageDates[slug]!
   return site.seo.updatedAt
 }
 

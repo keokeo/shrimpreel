@@ -47,10 +47,18 @@ export function registryTemplateVars(registry: ToolRegistry): Record<string, str
   }
 }
 
-// 替换 {{NAME}}；未知变量直接抛错，避免把拼错的占位符原样发布出去
+// 替换 {{NAME}}（NAME 只能是大写字母、数字和下划线，两侧可有空格）。任何其他 {{…}}——未知变量、小写、拼写有误、
+// 缺括号——都直接抛错，避免把拼错的占位符原样发布到 llms.txt
+const TEMPLATE_VAR = /^\{\{\s*([A-Z0-9_]+)\s*\}\}$/
 export function renderTemplateVars(text: string, vars: Record<string, string>) {
-  return text.replace(/\{\{\s*([A-Z0-9_]+)\s*\}\}/g, (_, name: string) => {
-    if (!(name in vars)) throw new Error(`未知的模板变量 {{${name}}}，可用：${Object.keys(vars).join(', ')}`)
+  const available = () => Object.keys(vars).join(', ')
+  // 出现 {{{ / }}}，或去掉成对的 {{…}} 后仍残留 {{ / }}，都是没写完整的占位符（例如 {{{TOOL_COUNT}}}、{{TOOL_COUNT}、{TOOL_COUNT}}）
+  const stray = /\{\{\{|\}\}\}/.exec(text) ?? /\{\{|\}\}/.exec(text.replace(/\{\{[^{}]*\}\}/g, ''))
+  if (stray) throw new Error(`模板里有不完整的占位符（"${stray[0]}"）：${text}，可用：${available()}`)
+  return text.replace(/\{\{[^{}]*\}\}/g, (placeholder) => {
+    const name = TEMPLATE_VAR.exec(placeholder)?.[1]
+    if (!name) throw new Error(`模板变量格式不对：${placeholder}（只能写 {{大写名}}），可用：${available()}`)
+    if (!Object.hasOwn(vars, name)) throw new Error(`未知的模板变量 {{${name}}}，可用：${available()}`)
     return vars[name]!
   })
 }

@@ -14,10 +14,8 @@ import {
   entryPath,
   findParentHub,
   findRenderableTool,
+  getDirectoryGroups,
   getHubTools,
-  getLiveHubs,
-  getLiveTools,
-  getToolsByCategory,
   localizeTool,
   resolveRelatedTools,
   type ToolManifest,
@@ -87,16 +85,14 @@ export function ToolCardGrid({ tools }: { tools: readonly ToolManifest[] }) {
   )
 }
 
-// 首页卡片墙：按分类列出上线的子工具，分类有 hub 时标题链接到 hub。没有子工具（模板默认）时不渲染
+// 首页卡片墙：按分类列出上线的子工具，分类有 hub 时标题链接到 hub。没有子工具（模板默认）时不渲染。
+// 分组和 hub 链接来自 getDirectoryGroups（validateRegistry 的孤儿页检查也用它）；标题下的数字就是下面卡片的张数
 export function ToolDirectory() {
   const c = useContent()
   const locale = useLocale()
-  const siteRegistry = registryFor(locale)
-  const groups = getToolsByCategory(siteRegistry)
-    .map((group) => ({ ...group, tools: group.tools.filter((tool) => !tool.home) }))
-    .filter((group) => group.tools.length > 0)
+  const groups = getDirectoryGroups(registryFor(locale))
   if (groups.length === 0) return null
-  const hubs = getLiveHubs(siteRegistry)
+  const cardCount = groups.reduce((sum, group) => sum + group.tools.length, 0)
   return (
     <section id="tools" className="scroll-mt-20 border-t border-line py-20" data-testid="tool-directory">
       <div className="container-page space-y-10">
@@ -104,22 +100,23 @@ export function ToolDirectory() {
           <p className="eyebrow">{c.tools.directoryEyebrow}</p>
           <h2 className="font-display text-4xl leading-tight">{c.tools.directoryTitle}</h2>
           <p className="text-muted" data-testid="tool-count">
-            {c.tools.count(getLiveTools(siteRegistry).length)}
+            {c.tools.count(cardCount)}
           </p>
         </div>
-        {groups.map((group) => {
-          const hub = hubs.find((h) => (h.hubCategories ?? []).includes(group.category))
+        {groups.map(({ category, tools, hub }) => {
+          // categories 是普通对象：用 Object.hasOwn，避免 'constructor' 这类分类名取到原型上的属性
+          const categoryLabel = Object.hasOwn(c.tools.categories, category) ? c.tools.categories[category] : category
           return (
-            <div key={group.category} className="space-y-4">
+            <div key={category} className="space-y-4">
               <div className="flex items-baseline justify-between gap-4">
-                <h3 className="text-xl font-semibold">{c.tools.categories[group.category] ?? group.category}</h3>
+                <h3 className="text-xl font-semibold">{categoryLabel}</h3>
                 {hub ? (
                   <LocalLink to={entryPath(hub)} className="inline-flex items-center gap-1.5 text-sm font-semibold hover:text-accent-text">
                     {localized(hub, locale).name} <ArrowRight className="size-4" />
                   </LocalLink>
                 ) : null}
               </div>
-              <ToolCardGrid tools={group.tools} />
+              <ToolCardGrid tools={tools} />
             </div>
           )
         })}
@@ -138,7 +135,8 @@ export function ToolPageView({ slug }: { slug: string }) {
   const hub = findParentHub(siteRegistry, base)
   const hubTools = tool.kind === 'hub' ? getHubTools(siteRegistry, tool.slug) : []
   const related = tool.kind === 'tool' ? resolveRelatedTools(siteRegistry, tool.slug) : []
-  const Widget = toolComponents[tool.slug]
+  // toolComponents 是普通对象：slug 为 'constructor' 等原型属性名时不能取到 Object.prototype 上的函数
+  const Widget = Object.hasOwn(toolComponents, tool.slug) ? toolComponents[tool.slug] : undefined
   const specs = [
     ...(tool.inputFormats?.length ? [{ label: c.tools.input, value: tool.inputFormats.join(', ') }] : []),
     ...(tool.outputFormats?.length ? [{ label: c.tools.output, value: tool.outputFormats.join(', ') }] : []),

@@ -5,11 +5,11 @@ import { faqJsonLd } from '#/components/Faq'
 import { ARTICLES, DEFAULT_LOCALE, LOCALES, site } from '#/config/site'
 import { en } from '#/content/en'
 import { absoluteUrl } from '#/lib/i18n'
-import { entryPath, findRenderableTool, getLiveEntries, getRegistryCounts, getRenderableTools, validateRegistry } from '#/registry/index'
+import { defineContentPage, defineRegistry, entryPath, findRenderableTool, getLiveEntries, getRegistryCounts, getRenderableTools, validateRegistry } from '#/registry/index'
 import { PRERENDER_PATHS } from '#/server/prerender'
 import { zh } from '#/content/zh'
 import { PUBLIC_PATHS, seoRoutes } from '#/server/seo'
-import { buildSiteRegistry, registryGate, siteToolRegistry } from '#/site/tool-registry'
+import { buildSiteRegistry, registryGate, sitePageDates, siteToolRegistry } from '#/site/tool-registry'
 
 // 模板（及每个站点）自己的 registry 门禁：registry 如实描述站上的公开页，sitemap、llms.txt、FAQ 与它逐字一致。
 // 站点改了 src/site/tool-registry.ts、文案或页面后这里失败，说明有一处没有同步
@@ -30,6 +30,31 @@ describe('站点 Tool Registry 门禁', () => {
   it('registry 本身通过门禁（结构、引用、孤儿页、多语言、红线词）', () => {
     const report = validateRegistry(siteRegistry, registryGate)
     expect(report.errors).toEqual([])
+  })
+
+  it('模板自带草稿 hub 单独上线（无上线子工具）时会被门禁拦下（hub-category-empty + orphan）', () => {
+    const onlyHubLive = defineRegistry({
+      categories: siteRegistry.categories,
+      navLinks: siteRegistry.navLinks,
+      tools: siteRegistry.tools.map((t) => (t.slug === 'ai-video-tools' ? { ...t, status: 'live' as const } : t)),
+      pages: siteRegistry.pages,
+    })
+    const codes = validateRegistry(onlyHubLive, registryGate).errors.map((e) => `${e.code}:${e.slug}`)
+    expect(codes).toEqual(expect.arrayContaining(['hub-category-empty:ai-video-tools', 'orphan:ai-video-tools']))
+  })
+
+  it('account 在 reservedSlugs 里（与 PRIVATE_PAGE 的 noindex 对齐），sitePageDates 与所有内容页一致', () => {
+    expect(registryGate.reservedSlugs).toContain('account')
+    const withAccount = defineRegistry({
+      categories: siteRegistry.categories,
+      navLinks: [...(siteRegistry.navLinks ?? []), 'account'],
+      tools: siteRegistry.tools,
+      pages: [...siteRegistry.pages, defineContentPage({ slug: 'account', title: 'Account', description: 'Account page.', status: 'live', updatedAt: site.seo.updatedAt, kind: 'about' })],
+    })
+    expect(validateRegistry(withAccount, registryGate).errors.map((e) => `${e.code}:${e.slug}`)).toContain('reserved-slug:account')
+    for (const page of siteRegistry.pages) {
+      expect(sitePageDates[page.slug]).toBe(page.updatedAt)
+    }
   })
 
   it('sitemap、llms.txt、首页 FAQ 与 registry 一致', async () => {

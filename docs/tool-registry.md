@@ -10,12 +10,12 @@
 | --- | --- | --- |
 | `src/registry/types.ts` | 共用 | manifest 类型：`ToolManifest`、`ContentPageManifest`、`ToolRegistry` |
 | `src/registry/define.ts` | 共用 | `defineTool()`、`defineContentPage()`、`defineRegistry()`；结构错误在定义时抛 `RegistryDefinitionError` |
-| `src/registry/queries.ts` | 共用 | `getLiveTools`、`getLiveHubs`、`getLivePages`、`getToolsByCategory`、`getHubTools`、`resolveRelatedTools`、`buildSearchIndex`、`localizeTool` 等 |
+| `src/registry/queries.ts` | 共用 | `getLiveTools`、`getLiveHubs`、`getLivePages`、`getToolsByCategory`、`getDirectoryGroups`、`getDirectoryTools`、`getHubTools`、`resolveRelatedTools`、`buildSearchIndex`、`localizeTool` 等 |
 | `src/registry/seo.ts` | 共用 | `buildToolMeta`、`buildFaqPageJsonLd`、`buildWebApplicationJsonLd`、`buildBreadcrumbJsonLd`、`buildHubCollectionJsonLd` |
 | `src/registry/artifacts.ts` | 共用 | sitemap 条目、llms.txt 的 `## Tools` / `## Pages` 行、`{{TOOL_COUNT}}` 等模板变量 |
 | `src/registry/validate.ts` | 共用 | `validateRegistry()`、`findForbiddenClaims()` 和各项生成物一致性检查 |
 | `src/components/ToolPage.tsx` | 共用 | 工具页、hub 页、首页卡片墙（`ToolDirectory`）、`toolPageHead()` |
-| `src/site/tool-registry.ts` | 站点 | 本站的子工具和 hub（`siteTools`）、组装完整 registry 的 `buildSiteRegistry(copy)`、门禁参数 `registryGate` |
+| `src/site/tool-registry.ts` | 站点 | 本站的子工具和 hub（`siteTools`）、内容页更新日期（`sitePageDates`）、组装完整 registry 的 `buildSiteRegistry(copy)`、门禁参数 `registryGate` |
 | `src/site/tool-components.tsx` | 站点 | 工具页里真正干活的交互组件，键是工具 slug |
 | `scripts/registry-check.mjs` | 共用 | `npm run registry:check` |
 
@@ -56,10 +56,10 @@ defineTool<ToolCategory>({
 
 - 页面：`/<slug>` 和每种语言的 `/<locale>/<slug>`，由 `src/routes/{-$locale}/$slug.tsx` 交给 `ToolPageView` 渲染：面包屑（首页 → 所属 hub → 本页）、H1、直接答案、交互组件（`src/site/tool-components.tsx` 里登记了才有）、规格（输入、输出、限制、价格）、FAQ、相关工具。
 - head：title、description、canonical、hreflang、OG / Twitter，JSON-LD 为 `WebApplication`（hub 为 `CollectionPage`）、`BreadcrumbList`、`FAQPage`，全部从同一个 manifest 生成；FAQPage 和页面上的 FAQ 用同一个数组。
-- 首页卡片墙：首页定价区上方的 `ToolDirectory` 按分类列出上线的子工具，分类有 hub 时标题旁链接到 hub，工具数用 `getLiveTools().length` 实时计算。没有子工具时整个区块不渲染。
+- 首页卡片墙：首页定价区上方的 `ToolDirectory` 通过 `getDirectoryGroups` 按分类列出上线的子工具，分类有 hub 时标题旁链接到该分类的第一个上线 hub，标题下显示的数字等于实际展示的卡片张数（`getDirectoryTools().length`；全站含首页工具的总数用 `getLiveTools().length`）。没有子工具时整个区块不渲染。
 - 相关内链：`resolveRelatedTools` 先取显式 `related`，不足 4 条时用同分类的上线工具补，再不足用其他分类补，最多 6 条。
 - sitemap：各语言一条，带 hreflang，lastmod 取 `updatedAt`；同时进入 `PUBLIC_PATHS`（收录白名单）和预渲染列表。
-- llms.txt：`## Tools` 段一行 `- [title](url): description`，与 manifest 逐字一致。`site.seo.llmsFacts` 里可以写 `{{TOOL_COUNT}}`、`{{HUB_COUNT}}`、`{{PAGE_COUNT}}`、`{{CATEGORY_COUNT}}`，按 registry 实时替换；拼错的变量名会让 llms.txt 报错，不会原样发出去。
+- llms.txt：`## Tools` 段一行 `- [title](url): description`，与 manifest 逐字一致。`site.seo.llmsFacts` 里可以写 `{{TOOL_COUNT}}`、`{{HUB_COUNT}}`、`{{PAGE_COUNT}}`、`{{CATEGORY_COUNT}}`，按 registry 实时替换；未知、小写或畸形占位符会让 llms.txt 报错，不会原样发出去。
 
 hub 写 `kind: 'hub'` 和 `hubCategories`，页面列出这些分类的上线工具（不含首页工具），数量用 `getHubTools().length`。
 
@@ -69,7 +69,7 @@ hub 写 `kind: 'hub'` 和 `hubCategories`，页面列出这些分类的上线工
 defineContentPage({ slug: 'about', title, description, related: ['png-vs-jpg'], status: 'live', updatedAt: '2026-12-01', kind: 'about' })
 ```
 
-内容页登记在 `buildSiteRegistry` 的 `pages` 里。内容页不套工具模板，要自己写路由文件（`src/routes/{-$locale}/<slug>.tsx`，门禁会检查文件存在；文章走 `site.articles`），但会进 sitemap 和孤儿页检查。不是 `legal` 的内容页还会追加到 llms.txt 的 `## Pages` 段。`kind: 'legal'` 的页面不检查入链。新增的路由同时加进 `src/server/seo.ts` 的 `BUILTIN_PATHS`（收录白名单）；门禁核对两边一致。
+内容页先在 `src/site/tool-registry.ts` 的 `sitePageDates` 里登记 `updatedAt`（不依赖文案，供 `src/server/seo.ts` 的 sitemap `lastmod` 直接读取），再在 `buildSiteRegistry` 的 `pages` 里用 `pageUpdatedAt(slug)` 登记。内容页不套工具模板，要自己写路由文件（`src/routes/{-$locale}/<slug>.tsx`，门禁会检查文件存在；文章走 `site.articles`），但会进 sitemap 和孤儿页检查。不是 `legal` 的内容页还会追加到 llms.txt 的 `## Pages` 段。`kind: 'legal'` 的页面不检查入链。新增的路由同时加进 `src/server/seo.ts` 的 `BUILTIN_PATHS`（收录白名单）；门禁核对两边一致。
 
 ## 门禁
 
@@ -79,23 +79,30 @@ defineContentPage({ slug: 'about', title, description, related: ['png-vs-jpg'], 
 | --- | --- |
 | slug 唯一、kebab-case（首页工具用 `''`）、不占用 `reservedSlugs`（登录、后台、语言前缀等） | error |
 | 结构：字段类型、`YYYY-MM-DD` 真实日期、价格格式、`hubCategories` 只给 hub | error |
-| 上线工具 FAQ ≥ 3 条且非空 | error |
+| 上线工具 FAQ ≥ 3 条且非空（含所有要求的非默认语言翻译） | error |
 | title 超过 60 字符；description 不在 120–160 字符；title / description 与其他页重复 | warning |
 | `related` 指向不存在、自己、未上线的条目；工具的 related 指向内容页或首页 | error |
-| category / hubCategories 不在 `categories` 里；hub 的分类没有上线工具 | error |
-| 孤儿页：上线条目没有首页卡片、所属 hub、其他上线页的 related 或 `navLinks` 入链（首页、法务页、`exemptSlugs` 除外） | error |
+| `categories` 重复；category / hubCategories 不在 `categories` 里；hub 的分类没有上线子工具（首页工具不算） | error |
+| 孤儿页：上线条目没有真实渲染出来的首页卡片 / 分类 hub 链接、所属 hub、非首页工具页或内容页的 related、或 `navLinks` 入链（首页、法务页、`exemptSlugs` 除外） | error |
 | 工具模板渲染的条目缺少某种非默认语言的翻译（含 limits） | error |
-| 文案命中 `forbiddenClaimPatterns`，且不在 `allowNegatedContexts` 覆盖的范围内 | error |
-| 传入 `artifacts` 时：sitemap 路径集合 = 上线条目、lastmod = updatedAt；llms.txt 的 Tools 行与 manifest 逐字一致、没有链到非上线页、非法务内容页都列出；可见 FAQ = FAQPage JSON-LD = manifest；页面显示的工具数 = `getLiveTools().length`，hub 显示的数量 = `getHubTools().length` | error |
+| 文案或传入的 `llms.txt` 命中 `forbiddenClaimPatterns`，且未被放行表述完整包含（不含其他规则命中） | error |
+| 传入 `artifacts` 时：sitemap 路径集合 = 上线条目、每个路径的 lastmod = updatedAt；llms.txt 的 Tools 行与 manifest 逐字一致、没有链到非上线页、非法务内容页都列出；可见 FAQ = FAQPage JSON-LD = manifest；全站工具数 = `getLiveTools().length`，卡片墙数量 = `getDirectoryTools().length`，各上线 hub 显示的数量 = `getHubTools().length` | error |
 
-站点的门禁参数在 `src/site/tool-registry.ts` 的 `registryGate`。红线词举例，非 AI 站拦截能力宣称，同时放行否定说法：
+站点的门禁参数在 `src/site/tool-registry.ts` 的 `registryGate`。红线词举例，非 AI 站拦截能力宣称，同时将否定表述绑定到对应规则（避免跨规则误放行，并用 `[ \t]` 限制单行、负向前瞻防止 `no AI-powered` 绕过）：
 
 ```ts
-forbiddenClaimPatterns: [/\bAI[- ]powered\b/i, /\bspeech recognition\b/i, /\bpro plan\b/i],
-allowNegatedContexts: [/\b(?:uses no|no|without) AI\b/i],
+forbiddenClaimPatterns: [
+  /\bAI[- ]powered\b/i,
+  /\bspeech recognition\b/i,
+  {
+    pattern: /\bAI\b/,
+    allow: [/\b(?:uses no|no|without|not using)[ \t]+AI\b(?![- \t]?powered)/i, /\bDoes[ \t](?:(?!\bAI\b)[\w \t])+?[ \t]use[ \t]AI\?/i],
+  },
+  'pro plan',
+],
 ```
 
-放行规则只放过与它重叠的那一处命中：`We use no AI, unlike AI-powered tools.` 里的 `AI-powered` 仍然报错。字符串规则按整词、不区分大小写匹配。
+放行表述必须**完整包含**该处命中，且同一放行范围内不能出现其他红线规则的命中：`no AI-powered limits`、`We use no AI, unlike AI-powered tools.` 以及 `Does this pro plan use AI?` 仍然报错。字符串规则按整词、不区分大小写匹配。
 
 ## PR 前必跑
 

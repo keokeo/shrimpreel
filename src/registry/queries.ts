@@ -53,12 +53,34 @@ export function getRenderableTools<C extends string>(registry: ToolRegistry<C>):
   return registry.tools.filter((tool) => tool.status === 'live' && !tool.home)
 }
 
-// 按分类分组的上线工具：分类顺序取 registry.categories，空分类不返回
+// 按分类分组的上线工具：分类顺序取 registry.categories（重复的只算一次，validateRegistry 会报 duplicate-category），空分类不返回
 export function getToolsByCategory<C extends string>(registry: ToolRegistry<C>): Array<{ category: C; tools: ToolManifest<C>[] }> {
   const live = getLiveTools(registry)
-  const declared = [...registry.categories]
+  const declared = [...new Set(registry.categories)]
   for (const tool of live) if (!declared.includes(tool.category)) declared.push(tool.category)
   return declared.map((category) => ({ category, tools: live.filter((tool) => tool.category === category) })).filter((group) => group.tools.length > 0)
+}
+
+export interface DirectoryGroup<C extends string = string> {
+  category: C
+  tools: ToolManifest<C>[]
+  // 分类标题链接的 hub：第一个 hubCategories 包含该分类的上线 hub，没有就是 undefined
+  hub?: ToolManifest<C>
+}
+
+// 首页卡片墙（src/components/ToolPage.tsx 的 ToolDirectory）实际渲染的内容：按分类分组的上线子工具（不含首页工具），
+// 每组最多链接一个 hub。卡片墙和 validateRegistry 的孤儿页检查都用它，两边不会各算各的
+export function getDirectoryGroups<C extends string>(registry: ToolRegistry<C>): DirectoryGroup<C>[] {
+  const hubs = getLiveHubs(registry)
+  return getToolsByCategory(registry)
+    .map((group) => ({ category: group.category, tools: group.tools.filter((tool) => !tool.home) }))
+    .filter((group) => group.tools.length > 0)
+    .map((group) => ({ ...group, hub: hubs.find((hub) => (hub.hubCategories ?? []).includes(group.category)) }))
+}
+
+// 首页卡片墙显示的工具数（= 卡片数）。全站工具数（含首页工具）仍是 getLiveTools().length
+export function getDirectoryTools<C extends string>(registry: ToolRegistry<C>): ToolManifest<C>[] {
+  return getDirectoryGroups(registry).flatMap((group) => group.tools)
 }
 
 // hub 聚合的上线工具（按 hubCategories），不含 hub 自己、其他 hub 和首页工具（首页由导航和 Logo 链接）；slug 不是 hub 时返回空数组

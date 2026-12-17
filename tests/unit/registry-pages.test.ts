@@ -8,7 +8,9 @@ import { absoluteUrl, getContent, loadContent } from '#/lib/i18n'
 import {
   buildLlmsToolLines,
   defineRegistry,
+  defineTool,
   entryPath,
+  getDirectoryTools,
   getHubTools,
   getLiveHubs,
   getLiveTools,
@@ -16,26 +18,37 @@ import {
   localizeTool,
   validateRegistry,
   type FaqItem,
+  type ToolManifest,
   type ToolRegistry,
 } from '#/registry/index'
 import { buildSiteRegistry, registryGate } from '#/site/tool-registry'
 import { checkPageJsonLd } from '../../scripts/seo-check.mjs'
 import { SUITE_TOOLS, imageHub, imageResizer, mergePdf, pngToJpg } from '../fixtures/registry/tool-suite'
 
+// 允许单个用例临时追加工具（如测试 'constructor' 原型属性名）或覆盖内容页日期，用完清理不影响其他用例
+const { extraTools, mockedSitePageDates } = vi.hoisted(() => ({
+  extraTools: [] as ToolManifest<string>[],
+  mockedSitePageDates: {} as Record<string, string>,
+}))
+
 vi.mock('#/site/tool-registry', async (importOriginal) => {
   const actual = await importOriginal<typeof import('#/site/tool-registry')>()
   const fixture = await import('../fixtures/registry/tool-suite')
   const categories = [...actual.TOOL_CATEGORIES, ...fixture.FIXTURE_CATEGORIES]
-  const merge = (base: ToolRegistry) => defineRegistry<string>({ categories, navLinks: base.navLinks, tools: [...base.tools, ...fixture.SUITE_TOOLS], pages: base.pages })
-  const cache = new WeakMap<object, ToolRegistry>()
+  Object.assign(mockedSitePageDates, actual.sitePageDates)
+  const merge = (base: ToolRegistry) =>
+    defineRegistry<string>({
+      categories: extraTools.length ? [...categories, ...extraTools.map((t) => t.category)] : categories,
+      navLinks: base.navLinks,
+      tools: [...base.tools, ...fixture.SUITE_TOOLS, ...extraTools],
+      pages: base.pages,
+    })
   return {
     ...actual,
+    sitePageDates: mockedSitePageDates,
     siteTools: [...actual.siteTools, ...fixture.SUITE_TOOLS],
     siteToolRegistry: merge(actual.siteToolRegistry),
-    buildSiteRegistry: (copy: Parameters<typeof actual.buildSiteRegistry>[0]) => {
-      if (!cache.has(copy)) cache.set(copy, merge(actual.buildSiteRegistry(copy)))
-      return cache.get(copy)!
-    },
+    buildSiteRegistry: (copy: Parameters<typeof actual.buildSiteRegistry>[0]) => merge(actual.buildSiteRegistry(copy)),
   }
 })
 
@@ -151,7 +164,7 @@ describe('上线工具后的页面与生成物', () => {
     expect(html).not.toContain('/gif-maker')
   })
 
-  it('hub 页与首页卡片墙：显示的数量等于 getHubTools / getLiveTools，卡片与上线工具一一对应', async () => {
+  it('hub 页与首页卡片墙：显示的数量等于 getHubTools / 卡片张数，卡片与上线子工具一一对应', async () => {
     const hubHtml = render(createElement(ToolPageView, { slug: 'image-tools' }))
     const hubCount = getHubTools(registry, 'image-tools').length
     expect(testIdText(hubHtml, 'hub-count')).toBe(getContent('en').tools.count(hubCount))
@@ -159,18 +172,22 @@ describe('上线工具后的页面与生成物', () => {
     expect(jsonLd(toolPageHead('en', 'image-tools'), 'CollectionPage').mainEntity.numberOfItems).toBe(hubCount)
 
     const homeHtml = render(createElement(ToolDirectory))
-    const toolCount = getLiveTools(registry).length
-    expect(testIdText(homeHtml, 'tool-count')).toBe(getContent('en').tools.count(toolCount))
     const cards = [...homeHtml.matchAll(/<a[^>]*data-testid="tool-card"[^>]*>/g)].map((m) => /href="([^"]+)"/.exec(m[0])![1])
+    // 卡片墙标题下的数字就是下面卡片的张数（不含首页工具），不会出现“5 tools”下面只有 4 张卡片
+    expect(testIdText(homeHtml, 'tool-count')).toBe(getContent('en').tools.count(cards.length))
+    expect(cards.length).toBe(getDirectoryTools(registry).length)
+    expect(cards.length).toBe(getLiveTools(registry).length - 1)
     expect(new Set(cards)).toEqual(new Set(getLiveTools(registry).filter((t) => !t.home).map(entryPath)))
     // 分类标题链接到对应的 hub
     for (const hub of getLiveHubs(registry)) expect(homeHtml).toContain(`href="${entryPath(hub)}"`)
 
     const rendered = {
-      renderedToolCount: Number(/\d+/.exec(testIdText(homeHtml, 'tool-count')!)![0]),
+      renderedDirectoryCount: Number(/\d+/.exec(testIdText(homeHtml, 'tool-count')!)![0]),
       renderedHubCounts: { 'image-tools': Number(/\d+/.exec(testIdText(hubHtml, 'hub-count')!)![0]) },
     }
     expect(validateRegistry(registry, { ...gate, artifacts: rendered }).errors).toEqual([])
+    // 门禁能发现卡片墙数字与卡片张数不符
+    expect(validateRegistry(registry, { ...gate, artifacts: { renderedDirectoryCount: getLiveTools(registry).length } }).errors.map((i) => i.code)).toEqual(['directory-count-mismatch'])
   })
 
   it('工具页和 hub 页的 JSON-LD 通过 seo-check 的结构化数据规则（各语言）', () => {
@@ -191,6 +208,37 @@ describe('上线工具后的页面与生成物', () => {
 
   it('浏览器端（当前语言文案）组装的 registry 与服务端计数一致', () => {
     expect(getLiveTools(buildSiteRegistry(getContent('zh'))).length).toBe(getLiveTools(registry).length)
+  })
+
+  it('原型链属性名（如 constructor）作为 slug 或 category 时 SSR 正常渲染、不取到 Object.prototype', () => {
+    const protoTool = defineTool({
+      ...pngToJpg,
+      slug: 'constructor',
+      name: 'Constructor tool',
+      title: 'Constructor Tool | Toolbox',
+      category: 'constructor',
+    })
+    extraTools.push(protoTool)
+    try {
+      const pageHtml = render(createElement(ToolPageView, { slug: 'constructor' }))
+      expect(decode(/<h1[^>]*>([\s\S]*?)<\/h1>/.exec(pageHtml)![1]!)).toBe('Constructor tool')
+      const dirHtml = render(createElement(ToolDirectory))
+      expect(dirHtml).toContain('>constructor</h3>')
+      expect(dirHtml).not.toContain('function Object()')
+    } finally {
+      extraTools.length = 0
+    }
+  })
+
+  it('sitemap 的内容页 lastmod 随 sitePageDates 实时更新（不加载文案）', async () => {
+    const prev = mockedSitePageDates.contact
+    mockedSitePageDates.contact = '2026-11-11'
+    try {
+      const xml = await (await seoRoutes.request('/sitemap.xml', {}, env)).text()
+      expect(xml).toContain(`<url><loc>${absoluteUrl('/contact')}</loc><lastmod>2026-11-11</lastmod>`)
+    } finally {
+      mockedSitePageDates.contact = prev!
+    }
   })
 
   it('sitemap（各语言 + hreflang）、llms.txt 的 ## Tools 段、收录白名单和预渲染列表都包含新工具，门禁全绿', async () => {

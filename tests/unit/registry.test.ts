@@ -21,7 +21,10 @@ import {
   findForbiddenClaims,
   findParentHub,
   findRenderableTool,
+  getDirectoryGroups,
+  getDirectoryTools,
   getHubTools,
+  getLiveEntries,
   getLiveHubs,
   getLivePages,
   getLiveTools,
@@ -57,9 +60,14 @@ const baseTool: ToolInput = {
 }
 
 // 在 fixture 的基础上替换 / 追加工具或页面，构造反例
-function variant(patch: { tools?: ToolRegistry['tools']; pages?: ToolRegistry['pages']; navLinks?: readonly string[] }): ToolRegistry {
+function variant(patch: {
+  categories?: readonly string[]
+  tools?: ToolRegistry['tools']
+  pages?: ToolRegistry['pages']
+  navLinks?: readonly string[]
+}): ToolRegistry {
   return defineRegistry({
-    categories: FIXTURE_CATEGORIES,
+    categories: patch.categories ?? FIXTURE_CATEGORIES,
     navLinks: patch.navLinks ?? fixtureRegistry.navLinks,
     tools: patch.tools ?? fixtureRegistry.tools,
     pages: patch.pages ?? fixtureRegistry.pages,
@@ -92,11 +100,23 @@ describe('defineTool / defineContentPage', () => {
     ['日期格式不对', { updatedAt: '2026/12/01' }],
     ['addedAt 格式不对', { addedAt: '12-01-2026' }],
     ['价格不是数字', { pricing: { price: 'free' } }],
+    ['pricing 为 null', { pricing: null }],
+    ['pricing 为数组', { pricing: [] }],
     ['货币不是三位代码', { pricing: { price: '1', priceCurrency: 'usd' } }],
     ['翻译缺字段', { translations: { zh: { name: '演示' } } }],
+    ['translations 为数组', { translations: [] }],
+    ['translations 为 null', { translations: null }],
+    ['translations 子项为 null', { translations: { zh: null } }],
     ['limits 为空串', { limits: '' }],
   ])('结构错误直接抛 RegistryDefinitionError：%s', (_, patch) => {
     expect(() => defineTool({ ...baseTool, ...patch } as ToolInput)).toThrow(RegistryDefinitionError)
+  })
+
+  it('defineTool / defineContentPage 传入 null 或非对象时抛 RegistryDefinitionError 而非 TypeError', () => {
+    for (const bad of [null, undefined, [], 'demo', 42]) {
+      expect(() => defineTool(bad as unknown as ToolInput)).toThrow(RegistryDefinitionError)
+      expect(() => defineContentPage(bad as unknown as Parameters<typeof defineContentPage>[0])).toThrow(RegistryDefinitionError)
+    }
   })
 
   it('内容页：slug、status、kind、日期都校验', () => {
@@ -214,13 +234,14 @@ describe('同源 SEO 生成器', () => {
     expect(buildWebApplicationJsonLd(defineTool({ ...baseTool, applicationCategory: 'MultimediaApplication' }), SITE).applicationCategory).toBe('MultimediaApplication')
   })
 
-  it('BreadcrumbList：首页 → 所属 hub → 本页', () => {
+  it('BreadcrumbList：首页 → 所属 hub → 本页；首页工具只输出单条首页节点', () => {
     const crumbs = buildBreadcrumbJsonLd(pngToJpg, SITE, { parents: [{ name: imageHub.name, path: entryPath(imageHub) }] })
     expect(crumbs.itemListElement).toEqual([
       { '@type': 'ListItem', position: 1, name: 'Home', item: SITE },
       { '@type': 'ListItem', position: 2, name: 'Image tools', item: `${SITE}/image-tools` },
       { '@type': 'ListItem', position: 3, name: pngToJpg.name, item: `${SITE}/png-to-jpg` },
     ])
+    expect(buildBreadcrumbJsonLd(home, SITE).itemListElement).toEqual([{ '@type': 'ListItem', position: 1, name: 'Home', item: SITE }])
   })
 
   it('hub 的 CollectionPage 数量等于 getHubTools', () => {
@@ -249,11 +270,17 @@ describe('sitemap 与 llms.txt 生成', () => {
     expect(buildLlmsPageLines(fixtureRegistry, SITE, ['/about'])).toHaveLength(1)
   })
 
-  it('模板变量按 registry 实时计数替换，未知变量直接报错', () => {
+  it('模板变量按 registry 实时计数替换，未知、小写或畸形占位符直接报错', () => {
     const vars = registryTemplateVars(fixtureRegistry)
     expect(renderTemplateVars('{{TOOL_COUNT}} tools in {{ CATEGORY_COUNT }} categories, {{HUB_COUNT}} hubs, {{PAGE_COUNT}} pages.', vars)).toBe('5 tools in 2 categories, 2 hubs, 3 pages.')
     expect(renderTemplateVars('No variables here.', vars)).toBe('No variables here.')
     expect(() => renderTemplateVars('{{TOOLS_COUNT}} tools', vars)).toThrow(/TOOLS_COUNT/)
+    expect(() => renderTemplateVars('{{tool_count}} tools', vars)).toThrow(/格式不对/)
+    expect(() => renderTemplateVars('{{TOOL-COUNT}} tools', vars)).toThrow(/格式不对/)
+    expect(() => renderTemplateVars('{{}} tools', vars)).toThrow(/格式不对/)
+    expect(() => renderTemplateVars('{{TOOL_COUNT} tools', vars)).toThrow(/不完整/)
+    expect(() => renderTemplateVars('{TOOL_COUNT}} tools', vars)).toThrow(/不完整/)
+    expect(() => renderTemplateVars('{{{TOOL_COUNT}}} tools', vars)).toThrow(/不完整/)
   })
 })
 
@@ -300,12 +327,39 @@ describe('validateRegistry 门禁', () => {
     expect(codes(swap(['']))).toEqual(['related-kind'])
   })
 
-  it('hubCategories 必须是已声明且有上线工具的分类', () => {
+  it('hubCategories 必须是已声明且有上线子工具的分类；只有首页工具的分类也算空，categories 重复报错', () => {
     const swap = (hubCategories: string[]) => variant({ tools: fixtureRegistry.tools.map((t) => (t.slug === 'pdf-tools' ? { ...t, hubCategories } : t)) })
     expect(codes(swap(['video']))).toContain('unknown-category')
     const noLivePdf = variant({ tools: fixtureRegistry.tools.filter((t) => t.slug !== 'merge-pdf') })
     expect(codes(noLivePdf)).toContain('hub-category-empty')
     expect(codes(variant({ tools: [...fixtureRegistry.tools, defineTool({ ...baseTool, slug: 'odd', category: 'audio' })] }))).toContain('unknown-category')
+    // 只有 home 工具上线、没有非首页子工具：hub 聚合为空且首页卡片墙不渲染，同时报 hub-category-empty 和 orphan
+    const onlyHomeAndHub = variant({ tools: [home, imageHub] })
+    expect(getHubTools(onlyHomeAndHub, 'image-tools')).toEqual([])
+    expect(getDirectoryGroups(onlyHomeAndHub)).toEqual([])
+    expect(getDirectoryTools(onlyHomeAndHub)).toEqual([])
+    expect(codes(onlyHomeAndHub)).toEqual(expect.arrayContaining(['hub-category-empty', 'orphan']))
+    // registry.categories 重复项报错，查询端仍自动去重
+    const dupCat = variant({ categories: ['image', 'pdf', 'image'] })
+    expect(codes(dupCat)).toContain('duplicate-category')
+    expect(getToolsByCategory(dupCat).map((g) => g.category)).toEqual(['image', 'pdf'])
+    expect(getRegistryCounts(dupCat).categories).toBe(2)
+  })
+
+  it('孤儿页：同分类第二个 hub 不在首页卡片墙里会报 orphan；hub / home 的 related 不渲染、不能掩盖孤儿页', () => {
+    // 第二个同分类 hub（与第一个同为无 order，排在后面）：ToolDirectory 只链接第一个 hub，第二个无入链必须报 orphan
+    const secondImageHub = defineTool({ ...imageHub, slug: 'image-suite', name: 'Image suite', title: 'Image Suite | Toolbox' })
+    expect(validateRegistry(variant({ tools: [...fixtureRegistry.tools, secondImageHub] })).errors.map((e) => `${e.code}:${e.slug}`)).toEqual(['orphan:image-suite'])
+    // hub 的 related 不渲染：即使第一个 hub 在 related 里写了第二个 hub，第二个 hub 依然是孤儿
+    const hubWithRelated = variant({
+      tools: [...fixtureRegistry.tools.map((t) => (t.slug === 'image-tools' ? { ...t, related: ['image-suite'] } : t)), secondImageHub],
+    })
+    expect(validateRegistry(hubWithRelated).errors.map((e) => `${e.code}:${e.slug}`)).toEqual(['orphan:image-suite'])
+    // home 的 related 也不渲染：home 写 related: ['image-suite'] 同样不能掩盖孤儿
+    const homeWithRelated = variant({
+      tools: [...fixtureRegistry.tools.map((t) => (t.home ? { ...t, related: ['image-suite'] } : t)), secondImageHub],
+    })
+    expect(validateRegistry(homeWithRelated).errors.map((e) => `${e.code}:${e.slug}`)).toEqual(['orphan:image-suite'])
   })
 
   it('孤儿页：没有首页卡片、hub、related 或导航入链的上线条目报错；首页、法务页和豁免项不报', () => {
@@ -323,12 +377,17 @@ describe('validateRegistry 门禁', () => {
     expect(validateRegistry(draftAbout).errors.map((e) => `${e.code}:${e.slug}`)).toEqual(['orphan:png-vs-jpg'])
   })
 
-  it('多语言：工具模板渲染的上线条目缺少翻译（含 limits）报错，首页工具不要求', () => {
+  it('多语言：工具模板渲染的上线条目缺少翻译（含 limits）或翻译 FAQ 少于 minFaqs 都报错，首页工具不要求', () => {
     const noZh = defineTool({ ...pngToJpg, translations: undefined })
     expect(codes(variant({ tools: fixtureRegistry.tools.map((t) => (t.slug === 'png-to-jpg' ? noZh : t)) }), { locales: ['zh'] })).toEqual(['translation-missing'])
     const noLimits = defineTool({ ...imageResizer, translations: { zh: { ...imageResizer.translations!.zh!, limits: undefined } } })
     expect(codes(variant({ tools: fixtureRegistry.tools.map((t) => (t.slug === 'image-resizer' ? noLimits : t)) }), { locales: ['zh'] })).toEqual(['translation-missing'])
     expect(codes(fixtureRegistry, { locales: ['zh', 'ja'] }).filter((c) => c === 'translation-missing')).toHaveLength(6)
+    // 非默认语言翻译的 FAQ 少于 3 条必须报 error（不能只出 warning）
+    const emptyZhFaqs = defineTool({ ...pngToJpg, translations: { zh: { ...pngToJpg.translations!.zh!, faqs: [] } } })
+    const report = validateRegistry(variant({ tools: fixtureRegistry.tools.map((t) => (t.slug === 'png-to-jpg' ? emptyZhFaqs : t)) }), { locales: ['zh'] })
+    expect(report.ok).toBe(false)
+    expect(report.errors.map((e) => `${e.code}:${e.slug}`)).toEqual(['faqs-too-few:png-to-jpg'])
   })
 })
 
@@ -341,8 +400,28 @@ describe('红线词守卫', () => {
     'Our AI picks the best quality.',
     'Upgrade to the Pro plan for batch mode.',
     'We use no AI, unlike other AI-powered converters.',
+    'no AI-powered limits, just pure speed.',
+    'without AI-powered delays.',
+    'Does our AI powered pro plan with speech recognition use AI?',
+    'Does this tool really need a pro plan to use AI?',
+    'Does it work offline\nUpgrade to our AI powered pro plan with speech recognition and use AI?',
+    'Does our AI tool use AI?',
   ])('拦截能力或付费宣称：%s', (text) => {
     expect(findForbiddenClaims(text, guard).length).toBeGreaterThan(0)
+  })
+
+  it('部分重叠不放行、宽泛放行句式不能吞掉其他红线规则', () => {
+    // 即使全局放行 /\bno AI\b/i，部分重叠也不放行 "AI-powered"
+    const globalGuard = { forbiddenClaimPatterns: [/\bAI[- ]powered\b/i, /\bAI\b/, 'pro plan'], allowNegatedContexts: [/\bno AI\b/i, /\bDoes [\w ]+ use AI\?/i] }
+    expect(findForbiddenClaims('no AI-powered limits', globalGuard).map((h) => h.match)).toEqual(['AI-powered', 'AI'])
+    // 全局放行句式里同时出现两条规则的命中时，放行失效、两条都会被拦
+    expect(findForbiddenClaims('Does this pro plan use AI?', globalGuard).map((h) => h.match)).toEqual(['AI', 'pro plan'])
+    // 按规则绑定 allow 时，即使其他规则没在句中匹配，allow 也不会放过无关规则
+    const scopedGuard = {
+      forbiddenClaimPatterns: [{ pattern: /\bAI\b/, allow: [/\bDoes [\w ]+ use AI\?/i] }, 'pro plan'],
+    }
+    expect(findForbiddenClaims('Does this pro plan use AI?', scopedGuard).map((h) => h.match)).toEqual(['AI', 'pro plan'])
+    expect(findForbiddenClaims('Does this pro plan work?', scopedGuard).map((h) => h.match)).toEqual(['pro plan'])
   })
 
   it.each(['This converter uses no AI.', 'No AI is involved.', 'It works without AI.', 'Not using AI keeps it fast.', 'Does PNG to JPG use AI?'])('放行否定表述：%s', (text) => {
@@ -369,6 +448,13 @@ describe('红线词守卫', () => {
     expect(codes(variant({ tools: fixtureRegistry.tools.map((t) => (t.slug === 'jpg-to-png' ? zhClaim : t)) }), guard)).toEqual(['forbidden-claim'])
     const draftClaim = defineTool({ ...baseTool, tagline: 'AI-powered.' })
     expect(codes(variant({ tools: [...fixtureRegistry.tools, draftClaim] }), guard)).toEqual([])
+    // 传了 artifacts.llmsText 时同步扫描 llms.txt 全文（如 llmsFacts 里的红线词）
+    const cleanLlms = ['# Toolbox', '', '## Key facts', '', '- Uses no AI.', '', '## Tools', '', ...buildLlmsToolLines(fixtureRegistry, SITE), '', '## Pages', '', ...buildLlmsPageLines(fixtureRegistry, SITE), ''].join('\n')
+    expect(codes(fixtureRegistry, { ...guard, artifacts: { siteUrl: SITE, llmsText: cleanLlms } })).toEqual([])
+    const dirtyLlms = cleanLlms.replace('- Uses no AI.', '- Built with AI-powered speech recognition and a Pro plan.')
+    const llmsReport = validateRegistry(fixtureRegistry, { ...guard, artifacts: { siteUrl: SITE, llmsText: dirtyLlms } })
+    expect(llmsReport.errors.filter((e) => e.code === 'forbidden-claim').length).toBeGreaterThanOrEqual(3)
+    expect(llmsReport.errors.some((e) => e.message.includes('llms.txt 第 5 行'))).toBe(true)
   })
 })
 
@@ -379,7 +465,19 @@ describe('生成物一致性断言', () => {
     expect(checkSitemapConsistency(fixtureRegistry, livePaths)).toEqual([])
     expect(checkSitemapConsistency(fixtureRegistry, livePaths.filter((p) => p !== '/merge-pdf')).map((i) => i.code)).toEqual(['sitemap-missing'])
     expect(checkSitemapConsistency(fixtureRegistry, [...livePaths, '/split-pdf']).map((i) => i.code)).toEqual(['sitemap-extra'])
-    expect(checkSitemapConsistency(fixtureRegistry, livePaths, { '/merge-pdf': '2026-01-01' }).map((i) => i.code)).toEqual(['sitemap-lastmod'])
+    const lastmod = Object.fromEntries(getLiveEntries(fixtureRegistry).map((entry) => [entryPath(entry), entry.updatedAt]))
+    expect(checkSitemapConsistency(fixtureRegistry, livePaths, lastmod)).toEqual([])
+    expect(checkSitemapConsistency(fixtureRegistry, livePaths, { ...lastmod, '/merge-pdf': '2026-01-01' }).map((i) => i.code)).toEqual(['sitemap-lastmod'])
+  })
+
+  it('传了 sitemapLastmod 时，缺 lastmod 的上线路径也报错（不能静默跳过）', () => {
+    const lastmod = Object.fromEntries(getLiveEntries(fixtureRegistry).map((entry) => [entryPath(entry), entry.updatedAt]))
+    const { ['/about']: _dropped, ...withoutAbout } = lastmod
+    const issues = checkSitemapConsistency(fixtureRegistry, livePaths, withoutAbout)
+    expect(issues.map((i) => [i.code, i.slug])).toEqual([['sitemap-lastmod', 'about']])
+    expect(issues[0]!.message).toContain('没有 lastmod')
+    // 只给一个路径的 lastmod：其余上线路径全部报缺失
+    expect(checkSitemapConsistency(fixtureRegistry, livePaths, { '/about': lastmod['/about']! })).toHaveLength(livePaths.length - 1)
   })
 
   function llms(toolLines = buildLlmsToolLines(fixtureRegistry, SITE), extra: string[] = []) {
@@ -397,10 +495,15 @@ describe('生成物一致性断言', () => {
     expect(checkLlmsConsistency(fixtureRegistry, llms().replace('## Tools', '## Utilities'), SITE).map((i) => i.code)).toEqual(['llms-tools-section'])
   })
 
-  it('其他语言前缀的链接按默认语言路径核对，外站链接忽略', () => {
+  it('其他语言前缀的链接按默认语言路径核对，外站链接忽略；双重语言前缀与标题含 ] 的野链接都会报错', () => {
     const text = llms(undefined, [`- [Home (zh)](${SITE}/zh)`, `- [About (zh)](${SITE}/zh/about)`, '- [Elsewhere](https://other.example/x): y'])
     expect(checkLlmsConsistency(fixtureRegistry, text, SITE, ['zh'])).toEqual([])
     expect(checkLlmsConsistency(fixtureRegistry, text, SITE).map((i) => i.code)).toEqual(['llms-stray-link', 'llms-stray-link'])
+    // 双重语言前缀 /zh/ja/about 只剥一次，必须报 llms-stray-link
+    expect(checkLlmsConsistency(fixtureRegistry, llms(undefined, [`- [Broken](${SITE}/zh/ja/about)`]), SITE, ['zh', 'ja']).map((i) => i.code)).toEqual(['llms-stray-link'])
+    // 标题含 ] 时不能跳过校验
+    expect(checkLlmsConsistency(fixtureRegistry, llms(undefined, [`- [Title [bracket]](${SITE}/nonexistent): bad`]), SITE).map((i) => i.code)).toEqual(['llms-stray-link'])
+    expect(checkLlmsConsistency(fixtureRegistry, llms(undefined, [`- [About [v2]](${SITE}/about): Wrong desc`]), SITE).map((i) => i.code)).toEqual(['llms-description-mismatch'])
   })
 
   it('可见 FAQ 与 JSON-LD 不逐字一致时报错', () => {
@@ -411,10 +514,15 @@ describe('生成物一致性断言', () => {
     expect(checkFaqConsistency('png-to-jpg', pngToJpg.faqs.slice(0, 2), jsonLd).map((i) => i.code)).toEqual(['faq-jsonld-mismatch'])
   })
 
-  it('页面显示的工具数必须等于上线工具数，hub 数必须等于 getHubTools', () => {
-    expect(checkToolCounts(fixtureRegistry, 5, { 'image-tools': 3, 'pdf-tools': 1 })).toEqual([])
+  it('页面显示的工具数必须等于上线工具数，hub 数必须等于 getHubTools，未知或非 hub 的 slug 报错', () => {
+    expect(checkToolCounts(fixtureRegistry, 5, { 'image-tools': 3, 'pdf-tools': 1 }, 4)).toEqual([])
     expect(checkToolCounts(fixtureRegistry, 7).map((i) => i.code)).toEqual(['tool-count-mismatch'])
+    expect(checkToolCounts(fixtureRegistry, undefined, undefined, 5).map((i) => i.code)).toEqual(['directory-count-mismatch'])
     expect(checkToolCounts(fixtureRegistry, undefined, { 'image-tools': 5 }).map((i) => i.code)).toEqual(['hub-count-mismatch'])
+    expect(checkToolCounts(fixtureRegistry, undefined, { nonexistent: 0 }).map((i) => i.code)).toEqual(['hub-count-unknown'])
+    expect(checkToolCounts(fixtureRegistry, undefined, { 'png-to-jpg': 0 }).map((i) => i.code)).toEqual(['hub-count-unknown'])
+    const withDraftHub = variant({ tools: [...fixtureRegistry.tools, defineTool({ ...imageHub, slug: 'draft-hub', status: 'draft' })] })
+    expect(checkToolCounts(withDraftHub, undefined, { 'draft-hub': 0 }).map((i) => i.code)).toEqual(['hub-count-unknown'])
   })
 
   it('validateRegistry 汇总 artifacts 检查；llms 缺 siteUrl 时提示', () => {

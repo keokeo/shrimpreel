@@ -23,8 +23,27 @@ export type ToolCategory = (typeof TOOL_CATEGORIES)[number]
 // 导航和页脚固定链接的页面（src/components/Nav.tsx、Footer.tsx），孤儿页检查把它们算作有入链
 const NAV_LINKS = ['guides', 'pricing', 'contact', 'privacy-policy', 'terms-of-service', 'refund-policy', 'report', ...(site.aiMetadata.enabled ? ['verify'] : [])]
 
-// 指南列表页随最新文章更新（与 src/server/seo.ts 的 sitemap lastmod 规则一致）
+// 指南列表页随最新文章更新
 const guidesUpdatedAt = [site.seo.updatedAt, ...ARTICLES.map((a) => a.updatedAt)].sort().at(-1)!
+
+// 公开内容页的 updatedAt，键是 slug。不依赖文案，所以 sitemap 的 lastmod（src/server/seo.ts）能直接读它而不加载 content；
+// buildSiteRegistry 里的内容页一律用 pageUpdatedAt(slug) 取日期，两边不会各写一份。新增内容页时先在这里登记日期
+export const sitePageDates: Readonly<Record<string, string>> = {
+  pricing: site.seo.updatedAt,
+  guides: guidesUpdatedAt,
+  ...Object.fromEntries(ARTICLES.map((article) => [article.slug, article.updatedAt])),
+  contact: site.seo.updatedAt,
+  report: site.seo.updatedAt,
+  verify: site.seo.updatedAt,
+  'privacy-policy': site.seo.updatedAt,
+  'terms-of-service': site.seo.updatedAt,
+  'refund-policy': site.seo.updatedAt,
+}
+
+function pageUpdatedAt(slug: string) {
+  if (!Object.hasOwn(sitePageDates, slug)) throw new Error(`内容页 "${slug}" 没有在 sitePageDates 里登记 updatedAt（src/site/tool-registry.ts）`)
+  return sitePageDates[slug]!
+}
 
 // 本站的子工具和 hub（不含首页工具）：文案（含各语言 translations）直接写在 manifest 里
 export const siteTools: readonly ToolManifest<ToolCategory>[] = [
@@ -114,14 +133,14 @@ export function buildSiteRegistry(copy: Content): ToolRegistry<ToolCategory> {
       ...siteTools,
     ],
     pages: [
-      defineContentPage({ slug: 'pricing', title: copy.meta.pricingTitle, description: copy.meta.pricingDescription, status: 'live', updatedAt: site.seo.updatedAt, kind: 'about' }),
+      defineContentPage({ slug: 'pricing', title: copy.meta.pricingTitle, description: copy.meta.pricingDescription, status: 'live', updatedAt: pageUpdatedAt('pricing'), kind: 'about' }),
       defineContentPage({
         slug: 'guides',
         title: copy.guides.metaTitle,
         description: copy.guides.description,
         related: ARTICLES.map((article) => article.slug),
         status: 'live',
-        updatedAt: guidesUpdatedAt,
+        updatedAt: pageUpdatedAt('guides'),
         kind: 'guide',
       }),
       ...ARTICLES.map((article) =>
@@ -130,24 +149,24 @@ export function buildSiteRegistry(copy: Content): ToolRegistry<ToolCategory> {
           title: `${copy.articles[article.key].title} | ${site.brandName}`,
           description: copy.articles[article.key].description,
           status: 'live',
-          updatedAt: article.updatedAt,
+          updatedAt: pageUpdatedAt(article.slug),
           kind: 'guide',
         }),
       ),
-      defineContentPage({ slug: 'contact', title: copy.meta.contactTitle, description: copy.meta.contactDescription, status: 'live', updatedAt: site.seo.updatedAt, kind: 'about' }),
+      defineContentPage({ slug: 'contact', title: copy.meta.contactTitle, description: copy.meta.contactDescription, status: 'live', updatedAt: pageUpdatedAt('contact'), kind: 'about' }),
       // 举报和 AI 标识验证是合规页，按法务页处理（豁免孤儿页检查，不进 llms.txt 的 Pages 段）
-      defineContentPage({ slug: 'report', title: copy.meta.reportTitle, description: copy.meta.reportDescription, status: 'live', updatedAt: site.seo.updatedAt, kind: 'legal' }),
+      defineContentPage({ slug: 'report', title: copy.meta.reportTitle, description: copy.meta.reportDescription, status: 'live', updatedAt: pageUpdatedAt('report'), kind: 'legal' }),
       defineContentPage({
         slug: 'verify',
         title: copy.meta.verifyTitle,
         description: copy.meta.verifyDescription,
         status: site.aiMetadata.enabled ? 'live' : 'draft',
-        updatedAt: site.seo.updatedAt,
+        updatedAt: pageUpdatedAt('verify'),
         kind: 'legal',
       }),
-      defineContentPage({ slug: 'privacy-policy', title: `${copy.legal.privacy.title} – ${site.brandName}`, description: copy.meta.privacyDescription, status: 'live', updatedAt: site.seo.updatedAt, kind: 'legal' }),
-      defineContentPage({ slug: 'terms-of-service', title: `${copy.legal.terms.title} – ${site.brandName}`, description: copy.meta.termsDescription, status: 'live', updatedAt: site.seo.updatedAt, kind: 'legal' }),
-      defineContentPage({ slug: 'refund-policy', title: `${copy.legal.refund.title} – ${site.brandName}`, description: copy.meta.refundDescription, status: 'live', updatedAt: site.seo.updatedAt, kind: 'legal' }),
+      defineContentPage({ slug: 'privacy-policy', title: `${copy.legal.privacy.title} – ${site.brandName}`, description: copy.meta.privacyDescription, status: 'live', updatedAt: pageUpdatedAt('privacy-policy'), kind: 'legal' }),
+      defineContentPage({ slug: 'terms-of-service', title: `${copy.legal.terms.title} – ${site.brandName}`, description: copy.meta.termsDescription, status: 'live', updatedAt: pageUpdatedAt('terms-of-service'), kind: 'legal' }),
+      defineContentPage({ slug: 'refund-policy', title: `${copy.legal.refund.title} – ${site.brandName}`, description: copy.meta.refundDescription, status: 'live', updatedAt: pageUpdatedAt('refund-policy'), kind: 'legal' }),
     ],
   })
   cache.set(copy, registry)
@@ -158,9 +177,10 @@ export function buildSiteRegistry(copy: Content): ToolRegistry<ToolCategory> {
 export const registryGate: ValidateOptions = {
   locales: LOCALES.filter((locale) => locale !== DEFAULT_LOCALE),
   // 非 registry 条目的站内路由和语言前缀，工具或内容页不能占用
-  reservedSlugs: ['sign-in', 'dashboard', 'checkout', 'phone-upload', 'admin', 'api', 'mcp', 'media', 'i', 'v', 's', ...LOCALES],
+  // account 是 /account 的私有页（src/server/seo.ts 的 PRIVATE_PAGE 强制 noindex），也不能被占用
+  reservedSlugs: ['sign-in', 'dashboard', 'account', 'checkout', 'phone-upload', 'admin', 'api', 'mcp', 'media', 'i', 'v', 's', ...LOCALES],
   // 红线词：不能出现的宣称。本站要登录、按积分收费，所以拦截“免注册”“无限次”“永久免费”一类说法；
-  // 非 AI 站可以加 /\bAI[- ]powered\b/i，再在 allowNegatedContexts 里放行 /\b(?:uses no|no|without) AI\b/i 这类否定表述
+  // 非 AI 站可以加 /\bAI[- ]powered\b/i 与 { pattern: /\bAI\b/, allow: [/\b(?:uses no|no|without)[ \t]+AI\b(?![- \t]?powered)/i] }
   forbiddenClaimPatterns: [/\bno (?:sign[- ]?up|account|login) (?:needed|required)\b/i, /\bunlimited (?:videos|renders|generations|credits)\b/i, /\bfree forever\b/i],
   allowNegatedContexts: [],
 }

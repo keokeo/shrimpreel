@@ -75,7 +75,9 @@ export interface BreadcrumbOptions {
 }
 
 export function buildBreadcrumbJsonLd(tool: { name: string; slug: string }, siteUrl: string, options: BreadcrumbOptions = {}) {
-  const trail = [{ name: options.homeName ?? 'Home', path: options.homePath ?? '/' }, ...(options.parents ?? []), { name: tool.name, path: options.path ?? entryPath(tool) }]
+  const home = { name: options.homeName ?? 'Home', path: options.homePath ?? '/' }
+  // 首页工具（slug ''）本身就是首页：只输出一个首页节点，不重复两个指向 / 的 ListItem
+  const trail = tool.slug === '' ? [home] : [home, ...(options.parents ?? []), { name: tool.name, path: options.path ?? entryPath(tool) }]
   return {
     '@context': 'https://schema.org',
     '@type': 'BreadcrumbList',

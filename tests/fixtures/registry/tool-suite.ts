@@ -1,6 +1,6 @@
 // 测试用的工具套装站 registry：一个首页工具、两个 hub、若干上线 / 草稿 / 下线工具和内容页。
 // 是一个“不用 AI”的格式转换站，用来覆盖红线词（AI 能力宣称）的正反例。
-import { defineContentPage, defineRegistry, defineTool, type FaqItem, type ToolText } from '#/registry/index'
+import { defineContentPage, defineRegistry, defineTool, type ClaimGuard, type FaqItem, type ToolText } from '#/registry/index'
 
 export const FIXTURE_CATEGORIES = ['image', 'pdf'] as const
 export type FixtureCategory = (typeof FIXTURE_CATEGORIES)[number]
@@ -216,8 +216,16 @@ export const fixtureRegistry = defineRegistry<FixtureCategory>({
   pages,
 })
 
-// 非 AI 站的红线：拦截 AI 能力宣称和未开售的付费方案，放行“不用 AI”类否定表述
-export const NON_AI_GUARD = {
-  forbiddenClaimPatterns: [/\bAI[- ]powered\b/i, /\bspeech recognition\b/i, /\bAI\b/, 'pro plan'],
-  allowNegatedContexts: [/\b(?:uses no|no|without|not using) AI\b/i, /\bDoes [\w\s]+ use AI\?/i, /用了 AI 吗/],
+// 非 AI 站的红线：拦截 AI 能力宣称和未开售的付费方案。放行表述绑定在 /\bAI\b/ 这一条规则上，只放过它自己的命中：
+// 否定说法（"uses no AI"）和 FAQ 问句（"Does … use AI?"）。[ \t] 不跨行；(?![- \t]?powered) 让 "no AI-powered …" 不被放行
+export const NON_AI_GUARD: ClaimGuard = {
+  forbiddenClaimPatterns: [
+    /\bAI[- ]powered\b/i,
+    /\bspeech recognition\b/i,
+    {
+      pattern: /\bAI\b/,
+      allow: [/\b(?:uses no|no|without|not using)[ \t]+AI\b(?![- \t]?powered)/i, /\bDoes[ \t](?:(?!\bAI\b)[\w \t])+?[ \t]use[ \t]AI\?/i, /用了 AI 吗/],
+    },
+    'pro plan',
+  ],
 }

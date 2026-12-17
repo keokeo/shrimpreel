@@ -27,6 +27,8 @@ export function isIsoDate(value: unknown): value is string {
 }
 
 const isText = (value: unknown) => typeof value === 'string' && value.trim().length > 0
+// 普通对象：排除 null 和数组（typeof [] 也是 'object'）
+export const isPlainObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const isStringList = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === 'string')
 
 function checkFaqs(value: unknown, field: string, problems: string[]) {
@@ -44,6 +46,10 @@ function checkFaqs(value: unknown, field: string, problems: string[]) {
 const TEXT_FIELDS = ['name', 'title', 'tagline', 'description', 'answer'] as const
 
 function checkText(text: Partial<ToolText>, prefix: string, problems: string[]) {
+  if (!isPlainObject(text)) {
+    problems.push(`${prefix || '文案'} 必须是对象`)
+    return
+  }
   for (const field of TEXT_FIELDS) {
     if (!isText(text[field])) problems.push(`${prefix}${field} 必须是非空字符串`)
   }
@@ -53,6 +59,7 @@ function checkText(text: Partial<ToolText>, prefix: string, problems: string[]) 
 
 // 工具 manifest 的结构问题；validateRegistry 对手写（未经 defineTool）的对象也会调用它
 export function toolShapeProblems(input: Partial<ToolInput> & Record<string, unknown>): string[] {
+  if (!isPlainObject(input)) return [`工具 manifest 必须是对象，实际 ${input === null ? 'null' : Array.isArray(input) ? '数组' : typeof input}`]
   const problems: string[] = []
   const { slug, kind, home, status } = input
   if (kind !== 'tool' && kind !== 'hub') problems.push(`kind 只能是 'tool' 或 'hub'，实际 ${JSON.stringify(kind)}`)
@@ -74,7 +81,8 @@ export function toolShapeProblems(input: Partial<ToolInput> & Record<string, unk
   if (input.applicationCategory !== undefined && !isText(input.applicationCategory)) problems.push('applicationCategory 写了就不能为空')
   if (input.hubCategories !== undefined && kind !== 'hub') problems.push("hubCategories 只能用在 kind: 'hub' 上")
   if (kind === 'hub' && (!Array.isArray(input.hubCategories) || input.hubCategories.length === 0)) problems.push('hub 必须声明至少一个 hubCategories')
-  if (input.pricing !== undefined) {
+  if (input.pricing !== undefined && !isPlainObject(input.pricing)) problems.push(`pricing 必须是 { price, priceCurrency } 对象，实际 ${JSON.stringify(input.pricing)}`)
+  else if (input.pricing !== undefined) {
     const pricing = input.pricing as { price?: unknown; priceCurrency?: unknown }
     if (typeof pricing.price !== 'string' || !PRICE_PATTERN.test(pricing.price)) problems.push(`pricing.price 必须是十进制数字字符串，实际 ${JSON.stringify(pricing.price)}`)
     if (pricing.priceCurrency !== undefined && (typeof pricing.priceCurrency !== 'string' || !CURRENCY_PATTERN.test(pricing.priceCurrency))) {
@@ -84,13 +92,14 @@ export function toolShapeProblems(input: Partial<ToolInput> & Record<string, unk
   if (!isIsoDate(input.updatedAt)) problems.push(`updatedAt 必须是合法的 YYYY-MM-DD 日期，实际 ${JSON.stringify(input.updatedAt)}`)
   if (input.addedAt !== undefined && !isIsoDate(input.addedAt)) problems.push(`addedAt 必须是合法的 YYYY-MM-DD 日期，实际 ${JSON.stringify(input.addedAt)}`)
   if (input.translations !== undefined) {
-    if (!input.translations || typeof input.translations !== 'object') problems.push('translations 必须是 { [locale]: 文案 } 对象')
-    else for (const [locale, text] of Object.entries(input.translations)) checkText(text ?? {}, `translations.${locale}.`, problems)
+    if (!isPlainObject(input.translations)) problems.push('translations 必须是 { [locale]: 文案 } 对象（不能是数组或 null）')
+    else for (const [locale, text] of Object.entries(input.translations)) checkText(text as Partial<ToolText>, `translations.${locale}.`, problems)
   }
   return problems
 }
 
 export function pageShapeProblems(input: Partial<ContentPageInput> & Record<string, unknown>): string[] {
+  if (!isPlainObject(input)) return [`内容页 manifest 必须是对象，实际 ${input === null ? 'null' : Array.isArray(input) ? '数组' : typeof input}`]
   const problems: string[] = []
   if (typeof input.slug !== 'string') problems.push('slug 必须是字符串')
   else if (input.slug !== '' && !SLUG_PATTERN.test(input.slug)) problems.push(`slug 必须是 kebab-case，实际 "${input.slug}"`)
@@ -106,7 +115,7 @@ export function pageShapeProblems(input: Partial<ContentPageInput> & Record<stri
 // 定义一个工具（或 hub）。结构不合法时抛 RegistryDefinitionError；pricing 缺省为免费（0 USD）
 export function defineTool<const C extends string>(input: ToolInput<C>): ToolManifest<C> {
   const problems = toolShapeProblems(input as unknown as ToolInput & Record<string, unknown>)
-  if (problems.length) throw new RegistryDefinitionError(`defineTool("${String(input?.slug)}")`, problems)
+  if (problems.length) throw new RegistryDefinitionError(`defineTool("${String(isPlainObject(input) ? input.slug : input)}")`, problems)
   const pricing = { price: input.pricing?.price ?? DEFAULT_PRICING.price, priceCurrency: input.pricing?.priceCurrency ?? DEFAULT_PRICING.priceCurrency }
   return Object.freeze({ ...input, entry: 'tool' as const, pricing })
 }
@@ -114,7 +123,7 @@ export function defineTool<const C extends string>(input: ToolInput<C>): ToolMan
 // 定义一个轻量内容页（指南、法务、关于）：不套工具模板，页面由站点自己的路由渲染，但参与 sitemap、llms.txt 和孤儿页检查
 export function defineContentPage(input: ContentPageInput): ContentPageManifest {
   const problems = pageShapeProblems(input as unknown as ContentPageInput & Record<string, unknown>)
-  if (problems.length) throw new RegistryDefinitionError(`defineContentPage("${String(input?.slug)}")`, problems)
+  if (problems.length) throw new RegistryDefinitionError(`defineContentPage("${String(isPlainObject(input) ? input.slug : input)}")`, problems)
   return Object.freeze({ ...input, entry: 'page' as const })
 }
 
